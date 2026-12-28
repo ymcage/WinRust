@@ -44,7 +44,7 @@ impl Grid {
         let slot = icon + 8;
         let gap = 4;
         let pct = pct.max(20);
-        let lang = if !vertical && label.chars().count() == 1 { slot } else { SYS_LANG_FULL };
+        let lang = if !vertical && label.chars().count() == 1 && !crate::lang::has_icon() { slot } else { SYS_LANG_FULL };
         let bat = if !show_pct { slot } else if vertical { slot + VERT_BAT_PCT_H } else { slot + gap + pct };
         let dev = slot + gap + pct;
         Self { icon, slot, gap, pct, lang, wifi: slot, vol: slot, bat, dev, end: SYS_END_PAD }
