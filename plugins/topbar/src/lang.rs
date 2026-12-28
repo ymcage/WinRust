@@ -11,7 +11,7 @@ mod worker;
 pub(crate) use layouts::{layouts, layout_names, CAN_SWITCH, OWN_SWITCH, LANG_TRY, takes_win_space};
 #[cfg(test)]
 use layouts::{KlidHint, keyboard_tag, klid_hint, layout_short, splits_services};
-pub(crate) use menu::{lang_menu, own_foreground, next_lang, preview_picker};
+pub(crate) use menu::{lang_menu, own_foreground, next_lang, preview_picker, toggle_chinese};
 #[cfg(test)]
 use menu::{row_to_mark, switch_label};
 pub(crate) use worker::{lang_target, LangRetry, lang_retry, set_lang, init, stop, refresh_lang, lang_ready, sync_poll_rate, LANG_LABEL, SIG, LANG_IDLE_MS};

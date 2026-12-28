@@ -140,6 +140,18 @@ pub(super) unsafe fn follow_in_picker() {
     });
 }
 
+/// Left click on the 中/英 indicator, like Windows' tray: a Shift tap in the app in front — the IME
+/// turns it into 中→英 / 英→中 exactly as if the key were pressed. False when the active input is not
+/// a Chinese IME (the caller then opens the language picker).
+pub(crate) unsafe fn toggle_chinese() -> bool {
+    if !LANG_LABEL.with_borrow(|l| matches!(l.as_str(), "中" | "英")) {
+        return false;
+    }
+    keys(&[VK_LSHIFT]);
+    refresh_lang();
+    true
+}
+
 /// The input language picker above the language button.
 pub(crate) unsafe fn lang_menu(bar: HWND) {
     picker(tip_cx(&bar_layout(bar), LANG), bar);

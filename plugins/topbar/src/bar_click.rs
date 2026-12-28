@@ -41,10 +41,11 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
         // right click: the virtual desktops (#367). Windows' own shortcuts for them need Explorer, like Win+Tab above
         TASKVIEW if !left && !mid && !find_other("Shell_TrayWnd").is_null() => desktops_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), TASKVIEW)),
         TASKVIEW if left => toggle_task_grid(),
-        // left: the language picker; right: straight to the next one (Win+Space is taken by the bar when there is more
-        // than one input method, and is gone under rs-shell)
-        LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
-        LANG => next_lang(BAR.load(Relaxed) as HWND, false),
+        // left on a Chinese IME (中/英): toggle 中↔英 like Windows' tray indicator did (a Shift tap in front); other
+        // layouts, or a second click while the picker is up, get the language picker. right: the picker always
+        // (Win+Space is taken by the bar when there is more than one input method, and is gone under rs-shell)
+        LANG if left && toggle_chinese() => (),
+        LANG => lang_menu(BAR.load(Relaxed) as HWND),
         WIFI_I if left => if let Some(k) = tray_click_kind(WIFI_I, opt(Opt::ClassicFlyouts) != 0) { fly::toggle_click(k); },
         WIFI_I => match net_right_click(quick::has_wifi()) {
             NetRightClick::WifiFlyout => fly::toggle_click(fly::Kind::Wifi),
