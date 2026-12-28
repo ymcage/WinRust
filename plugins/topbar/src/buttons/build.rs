@@ -12,7 +12,7 @@ pub(crate) fn refresh_buttons() {
         false
     }));
     progress::forget_closed();
-    unsafe { crate::tiler::sync(&wins); }
+    unsafe { crate::tiler::sync(&wins); crate::always_on_top::prune(); }
     BTNS.set(build_buttons(wins));
     unsafe { snap_group::refresh(); }
 }
@@ -26,14 +26,16 @@ thread_local! {
 /// button carries its name even before it runs.
 unsafe fn win7_label(pin: Option<usize>, w: HWND) -> String {
     if let Some(p) = pin {
-        let (target, aumid) = PINS.with_borrow(|pins| pins.get(p).map(|p| (p.target.clone(), p.aumid.clone())).unwrap_or_default());
-        if !target.is_empty() {
-            return mac::app_name(&target);
-        }
+        let (target, aumid, doc_stem) = PINS.with_borrow(|pins| pins.get(p).map(|p| {
+            let stem = if !p.file_manager && pinmatch::pin_document(&p.target, &p.args).is_some() {
+                std::path::Path::new(&wstr_of(&p.lnk)).file_stem().unwrap_or_default().to_string_lossy().into_owned()
+            } else { String::new() };
+            (p.target.clone(), p.aumid.clone(), stem)
+        }).unwrap_or_default());
+        if !doc_stem.is_empty() { return doc_stem; }
+        if !target.is_empty() { return mac::app_name(&target); }
         let name = mac::real_name("", null_mut(), &aumid);
-        if !name.is_empty() {
-            return name;
-        }
+        if !name.is_empty() { return name; }
     }
     if w.is_null() {
         return String::new();
@@ -49,16 +51,25 @@ unsafe fn win7_label(pin: Option<usize>, w: HWND) -> String {
 }
 
 pub(super) fn note_seen(seen: &mut Vec<isize>, wins: &[isize]) {
-    seen.retain(|w| wins.contains(w));
-    for &w in wins.iter().rev() { // z-order, top first: the oldest is usually at the bottom
-        if !seen.contains(&w) {
-            seen.push(w);
-        }
-    }
+    // z-order, top first: the oldest is usually at the bottom
+    super::order::refresh(seen, wins, wins.iter().rev());
 }
 
 pub(crate) fn in_seen_order(wins: &mut [HWND]) {
     SEEN.with_borrow(|s| wins.sort_by_key(|&w| s.iter().position(|&x| x == w as isize)));
+}
+
+/// In never-combine mode, a pin keeps its first window; later windows appear individually beside it.
+fn split_pin_button(btns: &mut Vec<Btn>, anchors: &mut Vec<(DragButton, DragButton)>, i: usize, w: HWND) {
+    let meta_icon = unsafe { win_meta(w).1 };
+    let pin_icon = PINS.with_borrow(|p| p.get(i).map_or(null_mut(), |x| x.icon));
+    let icon = if meta_icon.is_null() { pin_icon } else { meta_icon };
+    btns.push(Btn { pin: None, wins: vec![w], icon, mon: 0, title: unsafe { win_title(w) } });
+    PINS.with_borrow(|p| {
+        if let Some(p) = p.get(i) {
+            anchors.push((DragButton::Window(w as isize), DragButton::Pin(p.lnk.clone())));
+        }
+    });
 }
 
 pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
@@ -66,12 +77,7 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     let split = uncombine();
     let ordered = if split {
         ORDER.with_borrow_mut(|o| {
-            o.retain(|w| wins.contains(w));
-            for &w in &wins {
-                if !o.contains(&w) {
-                    o.push(w);
-                }
-            }
+            super::order::refresh(o, &wins, wins.iter());
             o.clone()
         })
     } else {
@@ -88,26 +94,33 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     let mut claimed: Vec<(usize, String)> = Vec::new();
     let explorer = file_explorer_exe();
     let explorer_pinned = !active && PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
+    let has_doc_pins = PINS.with_borrow(|p| p.iter().any(|p| !p.file_manager && pinmatch::pin_document(&p.target, &p.args).is_some()));
     for w in ordered {
         let exe = unsafe { exe_of(w) };
         if active && unsafe { file_manager::window(w, &exe) } {
             if let Some(i) = manager {
-                btns[1 + i].wins.push(w);
-                // labels mode: the file manager's folder path (#1037), or under Win7 the app's own name
-                if split || win7() { btns[1 + i].title = unsafe { win7_label(btns[1 + i].pin, w) }; }
+                if split && !btns[1 + i].wins.is_empty() {
+                    split_pin_button(&mut btns, &mut anchors, i, w);
+                } else {
+                    btns[1 + i].wins.push(w);
+                    if split { btns[1 + i].title = unsafe { win_title(w) }; }
+                    else if win7() { btns[1 + i].title = unsafe { win7_label(btns[1 + i].pin, w) }; }
+                }
             } else { loose.push(w); }
             continue;
         }
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
-        // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin without one
-        // stands for a single web app, never for all of them (#508)
+        // pins of one exe (#132, #508) tell windows apart by AppUserModelID; document pins match by target document title (#3711)
         let pin = PINS.with_borrow(|p| {
             let id = unsafe { win_meta(w).0 };
-            let keys = pinmatch::candidates(p.iter().enumerate().filter(|(_, p)| !p.file_manager).map(|(i, p)| (p.target.as_str(), (i, p.aumid.as_str()))), &exe, &id);
-            if keys.is_empty() {
-                return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
+            if has_doc_pins {
+                let title = unsafe { win_title(w) };
+                let docs = p.iter().enumerate().filter(|(_, p)| !p.file_manager).map(|(i, p)| (i, p.target.as_str(), p.args.as_str(), p.aumid.as_str()));
+                if let Some(i) = pinmatch::pick_doc_pin(docs, &exe, &id, &title) { return Some(i); }
             }
-            pinmatch::pick_pin(&keys, &mut claimed, &id)
+            let app_pins = p.iter().enumerate().filter(|(_, p)| !p.file_manager && (!has_doc_pins || pinmatch::pin_document(&p.target, &p.args).is_none()));
+            let keys = pinmatch::candidates(app_pins.map(|(i, p)| (p.target.as_str(), (i, p.aumid.as_str()))), &exe, &id);
+            if keys.is_empty() { pin_for_other_exe(p, &exe, &id) } else { pinmatch::pick_pin(&keys, &mut claimed, &id) }
         });
         match pin {
             Some(i) if !split || btns[1 + i].wins.is_empty() => {
@@ -118,17 +131,7 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
                     btns[1 + i].title = unsafe { win_title(w) };
                 }
             }
-            Some(i) => {
-                let meta_icon = unsafe { win_meta(w).1 };
-                let pin_icon = PINS.with_borrow(|p| p.get(i).map_or(null_mut(), |x| x.icon));
-                let icon = if meta_icon.is_null() { pin_icon } else { meta_icon };
-                btns.push(Btn { pin: None, wins: vec![w], icon, mon: 0, title: unsafe { win_title(w) } });
-                PINS.with_borrow(|p| {
-                    if let Some(p) = p.get(i) {
-                        anchors.push((DragButton::Window(w as isize), DragButton::Pin(p.lnk.clone())));
-                    }
-                });
-            }
+            Some(i) => split_pin_button(&mut btns, &mut anchors, i, w),
             None => loose.push(w),
         }
     }
@@ -140,8 +143,7 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
         // EnumWindows lists by z-order, so clicking a window would jump its button to the front: keep the order they first appeared in
         let mut keys: Vec<String> = vec![String::new(); btns.len()]; // keys[i] belongs to btns[i]; "" matches nothing
         ORDER.with_borrow_mut(|o| {
-            o.retain(|w| loose.contains(w));
-            o.extend(loose.iter().filter(|w| !o.contains(w)).copied().collect::<Vec<_>>());
+            super::order::refresh(o, &loose, loose.iter());
             for &w in o.iter() {
                 // windows of one app share a button (a click then offers the list); a generic host (Store apps, java...) is told apart by
                 // the window's own AppUserModelID, which is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
@@ -295,3 +297,7 @@ fn button_order_looks_each_key_up_once_and_keeps_ties_in_place() {
     let scans: usize = ids.iter().enumerate().filter(|&(_, &i)| i != 5 && i != 9).map(|(at, _)| at + 1).sum();
     assert_eq!(eqs.get(), scans + order.len());
 }
+
+#[cfg(test)]
+#[path = "build_tests.rs"]
+mod build_tests;

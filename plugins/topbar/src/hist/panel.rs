@@ -49,8 +49,7 @@ pub(super) unsafe fn clicked() -> bool {
 
 unsafe fn apply_window_style(hw: HWND, pw_px: i32, ph_px: i32) {
     let st = crate::style();
-    let dark: i32 = (!st.light()) as i32;
-    let _ = DwmSetWindowAttribute(hw, 20, &dark as *const i32 as _, 4);
+    winrust_common::style::set_dark_title_bar(hw, !st.light());
     let corner: i32 = if st.square() { 1 } else { 2 }; // DWMWCP_DONOTROUND / DWMWCP_ROUND
     let dwm = DwmSetWindowAttribute(hw, 33, &corner as *const i32 as _, 4) == 0;
     if st.square() || dwm {
@@ -62,9 +61,10 @@ unsafe fn apply_window_style(hw: HWND, pw_px: i32, ph_px: i32) {
     let _ = DwmSetWindowAttribute(hw, 34, &border as *const u32 as _, 4);
 }
 
-/// Resizes the panel in place, preserving any position the user dragged it to (only clamping if growth overflows).
+/// Looks again which cards are on show, and resizes the panel in place, preserving any position the user dragged it to (only clamping if growth overflows).
 pub(super) unsafe fn resize_and_repaint(hw: HWND) {
-    let ph = HIST.with_borrow(|v| {
+    search::refilter(); // the history or the search changed: the cards on show may have
+    let ph = search::with_view(|v| {
         let (_, ph) = content_and_panel_h(v);
         PANEL.with_borrow_mut(|p| {
             let Some(st) = p.as_mut() else { return };
@@ -103,7 +103,7 @@ pub(super) unsafe fn resize_and_repaint(hw: HWND) {
 }
 
 pub(super) unsafe fn ensure_visible(sel: usize) {
-    HIST.with_borrow(|v| {
+    search::with_view(|v| {
         let spans = card_spans(v);
         let Some(&(top, bottom)) = spans.get(sel) else { return };
         let (_, ph) = content_and_panel_h(v);
@@ -125,9 +125,12 @@ pub(super) unsafe fn paste_index(idx: usize) {
     let ctx = PANEL.with_borrow(|p| p.as_ref().map(|s| (s.bar, s.target)));
     close_panel();
     if let (Some(entry), Some((bar, target))) = (picked, ctx) {
-        if set_entry(bar, &entry) && !target.is_null() {
-            crate::force_fg(target);
-            crate::keys(&[VK_CONTROL, b'V' as u16]);
+        if set_entry(bar, &entry) {
+            if !target.is_null() {
+                crate::force_fg(target);
+                crate::keys(&[VK_CONTROL, b'V' as u16]);
+            }
+            HIST.with_borrow_mut(|v| store::push(v, entry.content)); // the newest again: `on_update` leaves our own copy alone
         }
     }
 }
@@ -151,6 +154,7 @@ pub unsafe fn show(bar: HWND, _cx: i32) {
         };
         RegisterClassW(&wc);
     }
+    let shown = HIST.with_borrow(|v| search::visible(v, ""));
     let (_, ph) = HIST.with_borrow(|v| content_and_panel_h(v));
     let (pw_px, ph_px) = (crate::sc(PANEL_W), crate::sc(ph));
     let (x, y) = cursor_origin(pw_px, ph_px);
@@ -173,7 +177,7 @@ pub unsafe fn show(bar: HWND, _cx: i32) {
     }
     apply_window_style(hw, pw_px, ph_px);
 
-    PANEL.set(Some(PanelState { hwnd: hw, bar, target, scroll: 0, sel: 0, hover: None, tracking: false, dragging: false }));
+    PANEL.set(Some(PanelState { hwnd: hw, bar, target, scroll: 0, sel: 0, hover: None, tracking: false, dragging: false, query: String::new(), shown }));
     PANEL_HW.store(hw as isize, Ordering::SeqCst);
     ShowWindow(hw, SW_SHOWNOACTIVATE); // never take the foreground: Start (or any input window) stays active
     clicked(); // forget the clicks before

@@ -1,11 +1,12 @@
 //! Oxid's settings: a Liquid Glass dock for WinRust. Drawn with rust-glass over the user's wallpaper.
 //!
-//! Every change is written at once to %ProgramData%\WinRust (glass.txt, icon-size.txt and the accent in colors.txt);
-//! the bar re-reads those files every second and repaints, so the dock changes while the slider moves.
+//! Changes are debounced (~140 ms trailing) before writing to %ProgramData%\WinRust (glass.txt, icon-size.txt and the
+//! accent in colors.txt) and flushed immediately on window close, welcome Done, or bar switch; the bar re-reads them.
 //!
 //!   oxid-settings --welcome             opens on the welcome page (the bar does this once, after a first install)
 //!   oxid-settings --shot <file.png>     draws the window into a picture instead of opening it (with --welcome: that page)
-//!                                       --page <0..2> picks the page of the settings, --tall <height> a taller window
+//!                                       --page <0..2> picks the page of the settings, --tall <height> a taller window,
+//!                                       --bar <n> the bar they set (0: the main one)
 #![windows_subsystem = "windows"]
 
 #[macro_use]
@@ -14,9 +15,11 @@ extern crate winrust_common;
 use rust_glass::prelude::*;
 use winrust_common::style::{self as st, GlassCfg};
 
+mod screens; // which bar the pages set
 mod welcome; // the first-run page
 
 mod accent;
+mod bg;
 mod preview;
 mod settings;
 
@@ -32,9 +35,11 @@ struct Glass {
     search: usize,
     fill: usize,
     float: usize,
+    kbd: usize,
     apps: Vec<String>,
     seen: Vec<(String, String)>,
-    frame: u32,
+    debounce: bg::SaveDebouncer,
+    bg: bg::BgTasks,
     round: f32,
     font: usize,
     icon: usize,
@@ -44,6 +49,7 @@ struct Glass {
     logo_id: Option<ImageId>,
     wall_size: (f32, f32),
     page: usize,
+    screens: screens::Screens,
     /// The welcome page is up instead of the settings.
     welcome: bool,
     /// True during headless --shot rendering (avoid persisting welcome_seen).
@@ -51,36 +57,64 @@ struct Glass {
 }
 
 impl Glass {
-    fn load() -> Self {
-        let mut cfg = st::glass_cfg();
-        // sizes never set apart yet: shown as the nearest of the ones offered to what the dock has now
-        let old = 22.0 + 16.0 * st::icon_size() as f32 / 100.0;
-        let height = st::dock_sizes(cfg.icon, cfg.dock, old).1;
-        let icon = st::nearest_size(&st::DOCK_ICONS, if cfg.icon > 0 { cfg.icon as f32 } else { old });
-        cfg.dock = st::DOCK_HEIGHTS[st::nearest_size(&st::DOCK_HEIGHTS, height)];
-        Glass {
-            tint: cfg.tint as f32 / 100.0,
-            clarity: cfg.clarity as f32 / 100.0,
-            appearance: (cfg.appearance as usize).min(2),
-            search: [0, 2, 1][(cfg.search as usize).min(2)], // shown as Off, Icon, Pill
-            fill: cfg.fill as usize,
-            float: if cfg.float { 2 } else if cfg.shelf { 0 } else { 1 }, // shown as Notch, Hides, Stays
+    fn load(sync_io: bool) -> Self {
+        let mut app = Glass {
+            tint: 0.0,
+            clarity: 0.0,
+            appearance: 0,
+            search: 0,
+            fill: 0,
+            float: 0,
+            kbd: 0,
             apps: st::dock_apps(),
-            seen: st::dock_seen(),
-            frame: 0,
-            round: cfg.round as f32 / 100.0,
-            font: if st::custom_ui_font().is_some() { 3 } else { (cfg.font as usize).min(3) },
-            icon,
+            seen: if sync_io { st::dock_seen() } else { Vec::new() },
+            debounce: bg::SaveDebouncer::default(),
+            bg: bg::BgTasks::default(),
+            round: 0.0,
+            font: 0,
+            icon: 0,
             accent: read_accent(),
-            cfg,
-            wall: wallpaper(),
+            cfg: st::GLASS_DEFAULT,
+            wall: if sync_io { wallpaper() } else { None },
             wall_id: None,
             logo_id: None,
             wall_size: (16.0, 9.0),
             page: 0,
+            screens: screens::Screens::load(),
             welcome: false,
             shot: false,
+        };
+        app.read(st::glass_cfg());
+        app
+    }
+
+    /// Writes any debounced changes immediately. Idempotent when nothing is pending.
+    pub(crate) fn flush_pending(&mut self) {
+        if let Some(accent_changed) = self.debounce.flush() {
+            if accent_changed {
+                write_accent(self.accent);
+            }
+            self.save();
         }
+    }
+
+    /// Shows the settings `cfg` on the pages.
+    fn read(&mut self, mut cfg: GlassCfg) {
+        // sizes never set apart yet: shown as the nearest of the ones offered to what the dock has now
+        let old = 22.0 + 16.0 * st::icon_size() as f32 / 100.0;
+        let height = st::dock_sizes(cfg.icon, cfg.dock, old).1;
+        self.icon = st::nearest_size(&st::DOCK_ICONS, if cfg.icon > 0 { cfg.icon as f32 } else { old });
+        cfg.dock = st::DOCK_HEIGHTS[st::nearest_size(&st::DOCK_HEIGHTS, height)];
+        self.tint = cfg.tint as f32 / 100.0;
+        self.clarity = cfg.clarity as f32 / 100.0;
+        self.appearance = (cfg.appearance as usize).min(2);
+        self.search = [0, 2, 1][(cfg.search as usize).min(2)]; // shown as Off, Icon, Pill
+        self.fill = cfg.fill as usize;
+        self.float = if cfg.float { 2 } else if cfg.shelf { 0 } else { 1 }; // shown as Notch, Hides, Stays
+        self.kbd = (cfg.kbd as usize).min(2);
+        self.round = cfg.round as f32 / 100.0;
+        self.font = if st::custom_ui_font().is_some() { 3 } else { (cfg.font as usize).min(3) };
+        self.cfg = cfg;
     }
 
     fn save(&mut self) {
@@ -92,10 +126,14 @@ impl Glass {
         self.cfg.fill = self.fill == 1;
         self.cfg.float = self.float == 2;
         self.cfg.shelf = self.float != 1;
+        self.cfg.kbd = self.kbd.min(2) as u8;
         self.cfg.round = (self.round * 100.0).round() as u8;
         let font_changed = self.cfg.font != self.font.min(3) as u8;
         self.cfg.font = self.font.min(3) as u8;
         self.cfg.icon = st::DOCK_ICONS[self.icon];
+        if self.save_screen() {
+            return; // the font and the accent are one for all bars
+        }
         let _ = st::save_glass(&self.cfg);
         if self.font < 3 && st::custom_ui_font().is_some() {
             let _ = st::set_custom_ui_font("");
@@ -126,6 +164,8 @@ impl App for Glass {
         if let Some((w, h, px)) = self.wall.take() {
             self.wall_size = (w as f32, h as f32);
             self.wall_id = Some(ctx.add_image(w, h, px));
+        } else if !self.shot {
+            self.bg.start_wallpaper(ctx.waker());
         }
         if let Some((w, h, px)) = logo() {
             self.logo_id = Some(ctx.add_image(w, h, px));
@@ -133,6 +173,10 @@ impl App for Glass {
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+        if let Some(Some((w, h, px))) = self.bg.poll_wallpaper() {
+            self.wall_size = (w as f32, h as f32);
+            self.wall_id = Some(ctx.add_image(w, h, px));
+        }
         let screen = ctx.screen;
         ctx.theme.dark = true;
         ctx.theme.accent = accent_color(self.accent);
@@ -150,18 +194,41 @@ impl App for Glass {
             None => ctx.background().gradient(screen.expand(64.0), 0.0, hex(0x2A7F8C), hex(0xD07A2C), vec2(0.5, 0.5)), // the ring's own teal and amber
         }
 
-        let before = (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float);
+        let before = (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float, self.kbd);
+        let bar = (self.screens.picked, self.screens.own, self.screens.parts);
         if self.welcome {
             self.welcome(ctx);
         } else {
             self.settings(ctx);
         }
-        if before != (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float) {
-            if before.7 != self.accent {
+        if bar.0 != self.screens.picked {
+            let next = self.screens.picked;
+            self.screens.picked = bar.0;
+            self.flush_pending();
+            self.pick_screen(next); // another bar's settings on the pages: nothing to write
+        } else if bar.1 != self.screens.own {
+            let next = self.screens.own;
+            self.screens.own = bar.1;
+            self.flush_pending();
+            self.screens.own = next;
+            self.set_own();
+        } else if before != (self.cfg, self.tint, self.clarity, self.appearance, self.round, self.font, self.icon, self.accent, self.search, self.fill, self.float, self.kbd) || bar.2 != self.screens.parts {
+            self.debounce.mark(before.7 != self.accent, std::time::Instant::now());
+        }
+        let now = std::time::Instant::now();
+        if let Some(accent_changed) = self.debounce.take_ready(now) {
+            if accent_changed {
                 write_accent(self.accent);
             }
             self.save();
+        } else if let Some(rem) = self.debounce.remaining(now) {
+            ctx.request_repaint_after(rem);
         }
+    }
+
+    fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        self.flush_pending();
+        true
     }
 }
 
@@ -207,11 +274,12 @@ fn show_open_window() -> bool {
 const TITLE: &str = "Oxid";
 
 fn main() -> Result<(), String> {
-    if winrust_common::vulkan::crashed() {
+    if winrust_common::vulkan::avoid() {
         rust_glass::avoid_vulkan();
     }
     let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
-    let mut app = Glass::load();
+    let is_shot = args.iter().any(|a| a == "--shot");
+    let mut app = Glass::load(is_shot);
     // asked for, or nobody has been here yet: the bar opens the page after a first install, this covers its failing to
     app.welcome = args.iter().any(|a| a == "--welcome") || st::welcome_due();
     let size = if app.welcome { welcome::WINDOW } else { (820.0, 640.0) };
@@ -219,6 +287,7 @@ fn main() -> Result<(), String> {
         // --page <n> [--tall <height>]: that page of the settings, in a window tall enough to see all of it
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)?.parse::<f32>().ok());
         app.page = arg("--page").map_or(0, |n| n as usize).min(2);
+        app.pick_screen(arg("--bar").map_or(0, |n| n as usize));
         return shot(file, &mut app, (size.0, clamp_tall(arg("--tall"), size.1)));
     }
     if show_open_window() {

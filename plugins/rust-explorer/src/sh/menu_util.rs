@@ -1,6 +1,5 @@
-use std::{cell::RefCell, ffi::c_void, mem::size_of, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
+use std::{cell::RefCell, mem::size_of, os::windows::ffi::OsStrExt, path::Path};
 use windows::{core::*, Win32::{Foundation::*, UI::{Shell::*, WindowsAndMessaging::*}}};
-use super::fileop::wide;
 
 pub(super) const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 pub(super) const CMIC_MASK_NOASYNC: u32 = 0x0000_0100;
@@ -45,49 +44,26 @@ pub fn menu_msg(m: u32, wp: usize, lp: isize) -> Option<isize> {
     }
 }
 
-/// Localized display name of Windows' "Send to > Compressed (zipped) folder", cached once to avoid per-click disk I/O.
-pub(crate) fn system_zip_name() -> Option<String> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\SendTo");
-        let f = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ZFSendToTarget")))?;
-        let mut fi: crate::SHFILEINFOW = unsafe { std::mem::zeroed() };
-        let ok = unsafe { crate::SHGetFileInfoW(wide(&f).as_ptr(), 0, &mut fi, size_of::<crate::SHFILEINFOW>() as u32, crate::SHGFI_DISPLAYNAME) };
-        if ok != 0 {
-            let end = fi.szDisplayName.iter().position(|&c| c == 0).unwrap_or(fi.szDisplayName.len());
-            let s = String::from_utf16_lossy(&fi.szDisplayName[..end]);
-            if !s.is_empty() { return Some(s); }
-        }
-        f.file_stem().map(|s| s.to_string_lossy().into_owned())
-    }).clone()
-}
-
-/// Strips matching Windows "Compressed (zipped) folder" rows from a single populated menu level without expanding submenus.
-pub(crate) unsafe fn strip_system_zip(menu: HMENU) {
-    let Some(name) = system_zip_name() else { return };
-    unsafe { strip_menu_name(menu, &name); }
-}
-
-pub(super) unsafe fn strip_menu_name(menu: HMENU, name: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuStringW, MF_BYPOSITION};
-    unsafe {
-        for i in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
-            let mut b = [0u16; 256];
-            let n = GetMenuStringW(menu, i as u32, Some(&mut b), MF_BYPOSITION);
-            if String::from_utf16_lossy(&b[..n.max(0) as usize]).replace('&', "").eq_ignore_ascii_case(name) {
-                let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
-            }
-        }
-    }
-}
-
 pub(super) fn is_plain_command(ftype: u32, has_submenu: bool, id: u32) -> bool {
     (1..=0x7FFF).contains(&id) && !has_submenu && (ftype & (MFT_SEPARATOR.0 | MFT_OWNERDRAW.0)) == 0
 }
 
 /// Replace the Shell's Home pin verbs without probing submenus, separators, or third-party owner-draw entries.
 pub(super) fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) {
+    delete_verbs(cm, menu, |v| v.eq_ignore_ascii_case("pintohome") || v.eq_ignore_ascii_case("unpinfromhome"));
+}
+
+/// Windows' Pin/Unpin from Start verbs belong to appresolver.dll: outside an Explorer shell they fail (access denied),
+/// and their state is Windows' Start layout, not WinRust's bar pins. WinRust draws its own Start pin item instead.
+pub(super) fn hide_shell_start_pins(cm: &IContextMenu, menu: HMENU) {
+    delete_verbs(cm, menu, is_start_pin_verb);
+}
+
+fn is_start_pin_verb(verb: &str) -> bool {
+    matches!(verb.to_ascii_lowercase().as_str(), "pintostartscreen" | "unpinfromstartscreen" | "pintostart" | "unpinfromstart" | "pin" | "unpin")
+}
+
+fn delete_verbs(cm: &IContextMenu, menu: HMENU, matches: impl Fn(&str) -> bool) {
     unsafe {
         for pos in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
             let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU, ..Default::default() };
@@ -97,7 +73,7 @@ pub(super) fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) {
             if cm.GetCommandString((mi.wID - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_err() { continue; }
             let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
             let verb = String::from_utf16_lossy(&verb[..end]);
-            if verb.eq_ignore_ascii_case("pintohome") || verb.eq_ignore_ascii_case("unpinfromhome") {
+            if matches(&verb) {
                 let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
             }
         }
@@ -115,6 +91,13 @@ pub(crate) fn top_windows() -> Vec<isize> {
     v
 }
 
+/// OpenWith.exe stays running and shows its old window again, so the chooser is never a "new" window (#3336).
+fn is_open_with(h: isize) -> bool {
+    let mut class = [0u16; 16];
+    let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(h as _, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..n.max(0) as usize]) == "Open With"
+}
+
 /// Dialogs the shell opens for a command ("Open with" > choose another app, Properties) can land partly or fully off
 /// screen on some setups. For a few seconds after the command, any new window that sticks out of its monitor is centered
 /// back inside the monitor's work area (works on any resolution, DPI, and multi-monitor layout).
@@ -122,7 +105,7 @@ pub(crate) fn keep_on_screen(before: Vec<isize>) {
     std::thread::spawn(move || {
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            for h in top_windows().into_iter().filter(|h| !before.contains(h)) {
+            for h in top_windows().into_iter().filter(|&h| !before.contains(&h) || is_open_with(h)) {
                 let _ = winrust_common::place::reposition_dialog(h as _, false);
             }
         }
@@ -157,7 +140,7 @@ pub(super) unsafe extern "system" fn menu_host_proc(h: windows_sys::Win32::Found
             crate::WM_DRAWITEM | crate::WM_MEASUREITEM if crate::menu::message(h, m, lp) => 1,
             crate::WM_INITMENUPOPUP => {
                 let res = menu_msg(m, wp, lp);
-                strip_system_zip(HMENU(wp as *mut c_void));
+                // leave the rows of "Send to" alone: its handler finds the chosen one by position, one row less and it takes the next (#4086)
                 if crate::menu::themed_shell_active() { crate::menu::init_shell_popup(wp as _); }
                 res.unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp))
             }
@@ -241,4 +224,22 @@ pub(super) unsafe fn invoke_shell_verb(cm: &IContextMenu, hwnd: HWND, id: i32, p
     let res = unsafe { cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO) };
     if res.is_ok() { keep_on_screen(before); }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_pin_verbs_are_hidden_and_home_pins_are_not() {
+        assert!(is_start_pin_verb("PinToStartScreen"));
+        assert!(is_start_pin_verb("UnpinFromStartScreen"));
+        assert!(is_start_pin_verb("PinToStart"));
+        assert!(is_start_pin_verb("unpinfromstart"));
+        assert!(is_start_pin_verb("pin"));
+        assert!(is_start_pin_verb("unpin"));
+        assert!(!is_start_pin_verb("pintohome"));
+        assert!(!is_start_pin_verb("unpinfromhome"));
+        assert!(!is_start_pin_verb("taskbarpin"));
+    }
 }

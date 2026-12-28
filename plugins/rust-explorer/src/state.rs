@@ -12,6 +12,23 @@ pub(crate) fn virt() -> (i32, i32, i32, i32) {
 /// Thumbnail edge in physical pixels; Ctrl+wheel steps it through THUMB_SIZES.
 pub(crate) static THUMB_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
 pub(crate) fn thumb() -> i32 { THUMB_PX.load(Relaxed) }
+/// Explorer-proportioned physical thumbnail edge for logical `size` at DPI `scale`.
+/// Keeps 1:1 pixels at 100% DPI, caps Extra Large at 256 px (matching Windows Shell's 256 px jumbo limit),
+/// and uses a smooth square-root curve on high-DPI displays (e.g. 4K 300%: 48->83, 96->150, 256->256)
+/// so icons never blow up to 288-768 px and folder thumbnails stay uniform with plain folder icons.
+pub(crate) fn thumb_px_for_scale(size: i32, scale: f32) -> i32 {
+    let scale = scale.max(1.0);
+    if size <= viewmode::SMALL {
+        return (size as f32 * scale).round().clamp(16.0, 64.0) as i32;
+    }
+    if scale <= 1.001 {
+        return size.clamp(16, 256);
+    }
+    let t = ((size - 48) as f32 / (256 - 48) as f32).clamp(0.0, 1.0);
+    let eff = 1.0 + (scale.sqrt() - 1.0) * (1.0 - t);
+    (size as f32 * eff).round().clamp(16.0, 256.0) as i32
+}
+pub(crate) fn thumb_px_for(size: i32) -> i32 { thumb_px_for_scale(size, ui::scale()) }
 /// Ctrl+wheel steps of the icon view in logical pixels, smallest first (Explorer: small 16, medium 48, large 96, extra large 256).
 pub(crate) const THUMB_SIZES: [i32; 9] = [viewmode::SMALL, 48, 64, 80, 96, 128, 160, 192, 256];
 pub(crate) fn thumb_size_file() -> PathBuf { icons_marker().with_file_name("folder-thumb-size.txt") }
@@ -27,45 +44,6 @@ pub(crate) fn saved_thumb_size() -> i32 {
 pub(crate) static VIEW_SIZE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
 pub(crate) fn view_size() -> i32 { VIEW_SIZE.load(Relaxed) }
 pub(crate) const GROUP_HEAD_PAD: i32 = 20; // top padding of the grouped icon view's pictures, so its 36 px date heading clears them
-thread_local! {
-    /// Thumbnail view: the file-type icon shown until an item's picture arrives, per system icon -> its thumbnail-list index.
-    pub(crate) static THUMB_ICONS: RefCell<std::collections::HashMap<i32, i32>> = RefCell::new(std::collections::HashMap::new());
-    /// Grouped icon view: same cache for `ghiml` (padded at the top by `GROUP_HEAD_PAD`).
-    pub(crate) static THUMB_ICONS_GROUPED: RefCell<std::collections::HashMap<i32, i32>> = RefCell::new(std::collections::HashMap::new());
-}
-
-/// The thumbnail list's copy of system icon `sys` (made once per listing and size), shown while the item's picture
-/// loads, as Explorer does. Not under an ST borrow: making the icon can pump messages (#722).
-pub(crate) fn thumb_icon(himl: isize, sys: i32) -> Option<i32> {
-    if sys < 0 || himl == 0 { return None; }
-    if let Some(i) = THUMB_ICONS.with_borrow(|m| m.get(&sys).copied()) { return Some(i); }
-    let i = unsafe {
-        let bmp = desk_icons::icon_hbitmap(sys, thumb());
-        if bmp.is_null() { return None; }
-        let i = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
-        i
-    };
-    (i >= 0).then(|| { THUMB_ICONS.with_borrow_mut(|m| { m.insert(sys, i); }); i })
-}
-
-/// Grouped icon view's copy of system icon `sys`, padded with `GROUP_HEAD_PAD` above it for `ghiml`.
-/// Not under an ST borrow: making the icon can pump messages (#722).
-pub(crate) fn thumb_icon_grouped(ghiml: isize, sys: i32) -> Option<i32> {
-    if sys < 0 || ghiml == 0 { return None; }
-    if let Some(i) = THUMB_ICONS_GROUPED.with_borrow(|m| m.get(&sys).copied()) { return Some(i); }
-    let i = unsafe {
-        let bmp = desk_icons::icon_hbitmap(sys, thumb());
-        if bmp.is_null() { return None; }
-        let padded = sh::pad_group(bmp as _);
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
-        if padded.is_null() { return None; }
-        let i = ImageList_Add(ghiml as _, padded as _, ptr::null_mut());
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(padded as _);
-        i
-    };
-    (i >= 0).then(|| { THUMB_ICONS_GROUPED.with_borrow_mut(|m| { m.insert(sys, i); }); i })
-}
 pub(crate) static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 pub(crate) static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
 
@@ -75,6 +53,7 @@ pub(crate) const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 pub(crate) static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 thread_local! { pub(crate) static BIN_SHOWN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 pub(crate) const SIZE_UNKNOWN: u64 = u64::MAX; // a folder whose size the background walk has not found yet
+#[derive(Clone)]
 pub(crate) struct Row { pub(crate) display_date: Option<u64>, pub(crate) name: String, pub(crate) dir: bool, pub(crate) size: u64, pub(crate) time: u64, pub(crate) icon: i32, pub(crate) thumb: i32, pub(crate) hdr: bool, pub(crate) grp: i32 } // size: SIZE_UNKNOWN = folder size not known yet; time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index; grp: group number, -1 when not grouped (0..7 by date)
 
 impl Row {
@@ -194,6 +173,7 @@ pub(crate) static THUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub(crate) const MENU_ZIP: u32 = 0x9001;
 pub(crate) const MENU_EXTRACT: u32 = 0x9002;
 pub(crate) const MENU_PIN: u32 = 0x9003;
+pub(crate) const MENU_START_PIN: u32 = 0x903A;
 pub(crate) const MENU_RENAME: u32 = 0x9004;
 pub(crate) const MENU_CMD: u32 = 0x9005;
 pub(crate) const MENU_TERM: u32 = 0x9006;
@@ -226,6 +206,22 @@ pub(crate) const MENU_WALLPAPER_SCREEN: u32 = 0x9040; // + the screen's index, f
 pub(crate) const WALLPAPER_SCREENS: usize = 8;
 
 
+
+#[cfg(test)]
+#[test]
+fn thumb_px_curve_matches_windows_and_stays_monotonic_at_high_dpi() {
+    for s in THUMB_SIZES {
+        assert_eq!(thumb_px_for_scale(s, 1.0), s);
+    }
+    for scale in [1.25f32, 1.5, 2.0, 2.5, 3.0] {
+        let px: Vec<i32> = THUMB_SIZES.into_iter().map(|s| thumb_px_for_scale(s, scale)).collect();
+        assert!(px.windows(2).all(|w| w[0] < w[1]), "scale {scale}: {px:?}");
+        assert_eq!(*px.last().unwrap(), 256, "scale {scale} XL cap");
+    }
+    assert!((76..=92).contains(&thumb_px_for_scale(48, 3.0)));
+    assert!((140..=160).contains(&thumb_px_for_scale(96, 3.0)));
+    assert_eq!(thumb_px_for_scale(256, 3.0), 256);
+}
 
 #[cfg(test)]
 #[test]

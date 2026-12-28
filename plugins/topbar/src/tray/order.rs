@@ -74,10 +74,17 @@ pub(crate) fn bar_idx() -> Vec<usize> {
         return Vec::new();
     }
     with_tray(|t, shown, all| {
-        let mut v: Vec<usize> = t.iter().enumerate().filter(|(_, x)| !x.hidden && kept(x, shown, all)).map(|(i, _)| i).collect();
-        // the saved list is also the order (#821); icons not in it keep the order they registered in, after the others
-        v.sort_by_key(|&i| shown.iter().position(|k| *k == t[i].key).unwrap_or(usize::MAX));
-        v
+        let visible = t.iter().enumerate().filter(|(_, icon)| !icon.hidden);
+        if shown.is_empty() {
+            return if all { visible.map(|(i, _)| i).collect() } else { Vec::new() };
+        }
+        // Look up each rank once. The registration index breaks ties for duplicate and unsaved keys.
+        let mut ranked: Vec<_> = visible.filter_map(|(i, icon)| {
+            let rank = shown.iter().position(|key| *key == icon.key);
+            (all || rank.is_some()).then_some((rank.unwrap_or(usize::MAX), i))
+        }).collect();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, i)| i).collect()
     })
 }
 
@@ -104,6 +111,7 @@ pub(crate) fn drag_shown(key: &str, target: &str) {
     move_registered(&mut cur, keys, key, target);
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
+    unsafe { second::invalidate(); }
 }
 
 /// Windows 11 keeps a "show on the taskbar" choice per icon (Settings, Personalization, Taskbar, other system tray icons):
@@ -250,6 +258,7 @@ pub(super) fn flip_shown(cur: &mut Vec<String>, key: &str) {
 pub(crate) fn reset_shown() {
     let _ = std::fs::remove_file(appdata_file("topbar-tray.txt"));
     SHOWN.set(windows_promoted());
+    unsafe { second::invalidate(); }
     OVER_ORDER.with_borrow_mut(|order| { let _ = std::fs::remove_file(&order.file); order.keys.clear(); });
 }
 
@@ -258,5 +267,6 @@ pub(crate) fn toggle_shown(key: &str) {
     flip_shown(&mut cur, key);
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
+    unsafe { second::invalidate(); }
 }
 

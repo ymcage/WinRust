@@ -1,6 +1,8 @@
 //! rust-explorer: reading a folder into rows, sorting and grouping them.
 //! (split out of main.rs; shares its items through `super::*`).
+#[cfg(test)]
 pub(super) use icon_groups::fill_icon_groups;
+pub(super) use icon_groups::fill_icon_groups_at;
 #[cfg(test)]
 pub(super) use rows::rows_of;
 
@@ -15,6 +17,7 @@ mod reader;
 mod refresh;
 mod rows;
 mod select;
+pub(crate) mod size_watch;
 
 use super::*;
 pub(super) use group::{
@@ -24,9 +27,10 @@ pub(super) use group::{
 #[cfg(test)]
 pub(super) use group::{bucket_of_day, BCTX, BucketCtx};
 pub(super) use icon_groups::{icon_group_label, sync_group_state};
+pub(crate) use icon_groups::has_visible_group_outside;
 pub(super) use load::{load, relist};
 pub(super) use reader::{Answer, answered, go, go_tab, front, go_then, loading, on_worker, start, reload, reload_kept, reload_then, reopen};
-pub(super) use refresh::refresh_if_changed;
+pub(super) use refresh::{in_use, refresh_if_changed};
 pub(super) use rows::{
     calc_dir_folder_sizes, changed_at, date_text, desk_rows_changed, folder_names_for,
     maybe_auto_calc_folder_sizes, resort_by_size, size_text, sort_column,
@@ -66,7 +70,7 @@ pub(super) fn desk_sort_col(id: i32) -> Option<usize> {
 
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 modified, 2 type, 3 size), ties by name.
 /// With `by` the rows are then ordered by date bucket or by type, so each heading is followed by its files.
-pub(super) fn sort_rows(rows: &mut [Row], col: usize, asc: bool, by: Option<Group>) {
+pub(crate) fn sort_rows(rows: &mut [Row], col: usize, asc: bool, by: Option<Group>) {
     fn key(r: &Row) -> &str { r.name.rsplit('\\').next().unwrap_or("") }
     let mixed = !desk() && (mixed_marker().exists() || (col == 3 && winrust_common::reg::get_dword(r"HKCU\Software\WinRust\Enhancements", "MixedBySize").unwrap_or(0) != 0));
     // by name first: each later sort keeps the order of the rows that are equal for it
@@ -124,7 +128,7 @@ pub(super) fn group_type_marker(downloads: bool) -> PathBuf { group_marker().wit
 
 /// What the rows of a folder window are gathered by: one of these or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Group { Date, Type }
+pub(crate) enum Group { Date, Type }
 
 /// The grouping the markers stand for. `date`: the date marker is there ("off" in Downloads, "on" elsewhere).
 pub(super) fn group_of_markers(downloads: bool, date: bool, by_type: bool) -> Option<Group> {
@@ -132,6 +136,7 @@ pub(super) fn group_of_markers(downloads: bool, date: bool, by_type: bool) -> Op
 }
 
 /// The other way round: which of the two markers (date, type) have to exist for `by`.
+#[cfg(test)]
 pub(super) fn markers_of_group(downloads: bool, by: Option<Group>) -> (bool, bool) {
     (downloads != (by == Some(Group::Date)), by == Some(Group::Type))
 }
@@ -143,11 +148,76 @@ pub(super) fn downloads_dir() -> Option<PathBuf> {
 
 pub(super) fn same_path(a: &str, b: &str) -> bool { a.trim_end_matches(['\\', '/']).to_lowercase() == b.trim_end_matches(['\\', '/']).to_lowercase() }
 
-/// The headings the rows of `dir` are shown under: Windows groups the Downloads folder by date out of the box,
-/// and the folder menu can switch grouping on everywhere (or off in Downloads).
+fn norm_group_key(dir: &Path) -> String {
+    dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+fn folder_groups_file() -> PathBuf {
+    mixed_marker().with_file_name("folder-groups.txt")
+}
+
+struct GroupCache {
+    map: std::collections::HashMap<String, Option<Group>>,
+    stamp: Option<(u64, u64)>,
+}
+
+static GROUP_CACHE: std::sync::OnceLock<std::sync::Mutex<GroupCache>> = std::sync::OnceLock::new();
+
+fn group_file_stamp(f: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(f).ok()?;
+    Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64))
+}
+
+fn parse_folder_groups(text: &str) -> std::collections::HashMap<String, Option<Group>> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let Some((kind, path)) = line.split_once('\t') else { continue };
+        let val = match kind.trim() {
+            "date" => Some(Group::Date),
+            "type" => Some(Group::Type),
+            "none" => None,
+            _ => continue,
+        };
+        let key = path.trim().trim_end_matches(['\\', '/']).to_lowercase();
+        if !key.is_empty() { map.insert(key, val); }
+    }
+    map
+}
+
+fn format_folder_groups(map: &std::collections::HashMap<String, Option<Group>>) -> String {
+    let mut items: Vec<(&String, &Option<Group>)> = map.iter().collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (k, v) in items {
+        let tag = match v { Some(Group::Date) => "date", Some(Group::Type) => "type", None => "none" };
+        out.push_str(tag);
+        out.push('\t');
+        out.push_str(k);
+        out.push('\n');
+    }
+    out
+}
+
+fn saved_folder_group(dir: &Path) -> Option<Option<Group>> {
+    let cache = GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(GroupCache { map: Default::default(), stamp: None }));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let f = folder_groups_file();
+    let s = group_file_stamp(&f);
+    if g.stamp != s {
+        let text = fs::read_to_string(&f).unwrap_or_default();
+        g.map = parse_folder_groups(&text);
+        g.stamp = s;
+    }
+    g.map.get(&norm_group_key(dir)).copied()
+}
+
+/// The headings the rows of `dir` are shown under: per-folder override first, then Windows ShellBags,
+/// else Downloads grouped by date and global markers as fallback.
 pub(super) fn group_by(dir: &Path) -> Option<Group> {
     if cfg!(test) || desk() || this_pc(dir) || ui::searching() { return None; }
     if sh::is_portable(&dir.to_path_buf()) { return None; }
+    if let Some(saved) = saved_folder_group(dir) { return saved; }
+    if let Some(bag_grp) = shellbags::for_dir(dir).and_then(|b| b.group) { return bag_grp; }
     let downloads = is_downloads(dir);
     group_of_markers(downloads, if downloads { group_off_marker() } else { group_marker() }.exists(), group_type_marker(downloads).exists())
 }
@@ -156,17 +226,24 @@ pub(super) fn is_downloads(dir: &Path) -> bool {
     downloads_dir().is_some_and(|d| same_path(&dir.to_string_lossy(), &d.to_string_lossy()))
 }
 
-/// The "Group by date" and "Group by type" switches of the folder menu: picks `by`, or no grouping when it is on already.
-/// Downloads (by date by default) and all other folders are switched apart.
+/// The "Group by date" and "Group by type" switches of the folder menu: picks `by` for this folder,
+/// or turns grouping off when it is on already (saved per-folder in `folder-groups.txt`).
 pub(super) fn flip_group(dir: &Path, by: Group) {
-    let downloads = is_downloads(dir);
-    let (date, by_type) = markers_of_group(downloads, (group_by(dir) != Some(by)).then_some(by));
-    for (marker, want) in [(if downloads { group_off_marker() } else { group_marker() }, date), (group_type_marker(downloads), by_type)] {
-        if want {
-            if let Some(d) = marker.parent() { let _ = fs::create_dir_all(d); }
-            let _ = fs::write(marker, "1");
-        } else {
-            let _ = fs::remove_file(marker);
-        }
+    let next = (group_by(dir) != Some(by)).then_some(by);
+    let cache = GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(GroupCache { map: Default::default(), stamp: None }));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let f = folder_groups_file();
+    let s = group_file_stamp(&f);
+    if g.stamp != s {
+        g.map = parse_folder_groups(&fs::read_to_string(&f).unwrap_or_default());
+        g.stamp = s;
+    }
+    g.map.insert(norm_group_key(dir), next);
+    if let Some(p) = f.parent() { let _ = fs::create_dir_all(p); }
+    let tmp = f.with_file_name(format!("folder-groups.{}.tmp", std::process::id()));
+    if fs::write(&tmp, format_folder_groups(&g.map)).and_then(|_| fs::rename(&tmp, &f)).is_ok() {
+        g.stamp = group_file_stamp(&f);
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }

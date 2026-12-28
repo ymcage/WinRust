@@ -111,6 +111,10 @@ pub(crate) fn set_volume(v: f32) {
 
 /// Reads the selected display again: on opening the view and after a change of its mode.
 pub(crate) fn read_display() {
+    if mini::reuse_display() {
+        DISP.with_borrow_mut(|d| d.night = ext::night_kelvin() > 0);
+        return;
+    }
     let cur = display::current();
     let rates = cur.map_or(vec![], |c| display::rates_at(&display::modes(), c));
     let segs = segments(&rates, cur.map_or(0, |c| c.hz));
@@ -130,7 +134,7 @@ pub(crate) fn badge(page: usize) -> Option<Badge> {
     match page {
         NET_PAGE => SNAP.with_borrow(|s| s.net.as_ref().map(|n| if n.good { Badge::Good(connected_text().into()) } else { Badge::Warn })),
         BT_PAGE => {
-            let n = bt::state().paired.iter().filter(|d| d.connected).count();
+            let n = bt::connected_count();
             (n > 0).then(|| Badge::Plain(n.to_string()))
         }
         WU_PAGE => {

@@ -1,5 +1,5 @@
 use std::{cell::RefCell, ffi::c_void, path::{Path, PathBuf}};
-use windows::{core::*, Win32::{Foundation::*, System::Com::*, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}}};
+use windows::{core::*, Win32::{Foundation::*, System::Com::*, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::SW_SHOWNORMAL}}};
 
 // ---------- phones, cameras and other portable (MTP) devices ----------
 // They are not drives: Windows shows them under This PC through the shell. Their folders get readable paths here
@@ -7,6 +7,14 @@ use windows::{core::*, Win32::{Foundation::*, System::Com::*, UI::{Shell::*, Win
 // SHCreateItemFromParsingName on some phones: the storage folder then never opened (#319).
 
 pub const PORTABLE: &str = "Portable devices";
+
+/// A connected portable (MTP/WPD) device shown in the Devices sidebar section and This PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableDevice {
+    pub name: String,
+    pub path: PathBuf,
+    pub icon: i32,
+}
 
 thread_local! {
     pub(super) static ITEMS: RefCell<std::collections::HashMap<PathBuf, IShellItem>> = RefCell::new(std::collections::HashMap::new());
@@ -108,11 +116,26 @@ fn shell_enumeration_keeps_partial_batches_and_restarts_on_failure() {
     }
 }
 
-/// The devices under This PC that are not drives (no file-system path): phones, cameras, media players.
-pub fn portable_devices() -> Vec<String> {
+unsafe fn item_icon(it: &IShellItem) -> i32 {
+    let Ok(pidl) = (unsafe { SHGetIDListFromObject(it) }) else { return -1; };
+    let mut fi: windows_sys::Win32::UI::Shell::SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        windows_sys::Win32::UI::Shell::SHGetFileInfoW(
+            pidl as *const u16, 0, &mut fi, size_of::<windows_sys::Win32::UI::Shell::SHFILEINFOW>() as u32,
+            windows_sys::Win32::UI::Shell::SHGFI_PIDL
+                | windows_sys::Win32::UI::Shell::SHGFI_SYSICONINDEX
+                | windows_sys::Win32::UI::Shell::SHGFI_SMALLICON,
+        )
+    };
+    unsafe { CoTaskMemFree(Some(pidl as *const c_void)) };
+    if ok != 0 { fi.iIcon } else { -1 }
+}
+
+/// Connected portable (MTP/WPD) devices under This PC with their display names, virtual paths and Shell icon indices.
+pub fn portable_device_list() -> Vec<PortableDevice> {
     unsafe {
         let Ok(pc) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None) else { return vec![] };
-        children(&pc).unwrap_or_default().iter().filter_map(|it| {
+        let devices: Vec<PortableDevice> = children(&pc).unwrap_or_default().iter().filter_map(|it| {
             use windows::Win32::System::SystemServices::{SFGAO_FILESYSANCESTOR, SFGAO_FILESYSTEM, SFGAO_FOLDER};
             let a = it.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_FILESYSANCESTOR).ok()?.0;
             // drives and known folders carry a file-system path or contain one; a device has neither
@@ -120,16 +143,34 @@ pub fn portable_devices() -> Vec<String> {
             let parse = name_of(it, SIGDN_DESKTOPABSOLUTEPARSING)?;
             if !parse.contains(r"\\?\") { return None; } // device paths (\\?\usb#..., \\?\swd#wpdbusenum#...), not shell folders like Network
             let shown = name_of(it, SIGDN_NORMALDISPLAY)?;
-            ITEMS.with_borrow_mut(|m| m.insert(PathBuf::from(PORTABLE).join(&shown), it.clone()));
-            Some(shown)
-        }).collect()
+            let path = PathBuf::from(PORTABLE).join(&shown);
+            let icon = item_icon(it);
+            ITEMS.with_borrow_mut(|m| m.insert(path.clone(), it.clone()));
+            Some(PortableDevice { name: shown, path, icon })
+        }).collect();
+        ITEMS.with_borrow_mut(|m| {
+            m.retain(|k, _| !k.starts_with(PORTABLE) || devices.iter().any(|d| k.starts_with(&d.path)));
+        });
+        devices
     }
 }
 
-/// The rows of a portable-device folder: (name, is folder). None when the device is gone.
-pub fn portable_rows(dir: &PathBuf) -> Option<Vec<(String, bool)>> {
+/// The devices under This PC that are not drives (no file-system path): phones, cameras, media players.
+pub fn portable_devices() -> Vec<String> {
+    portable_device_list().into_iter().map(|d| d.name).collect()
+}
+
+const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 12 }; // System.Size
+
+unsafe fn item_size(it: &IShellItem) -> Option<u64> {
+    let it2: IShellItem2 = it.cast().ok()?;
+    unsafe { it2.GetUInt64(&PKEY_SIZE).ok() }
+}
+
+/// The rows of a portable-device folder: (name, is folder, size in bytes when reported). None when the device is gone.
+pub fn portable_rows(dir: &PathBuf) -> Option<Vec<(String, bool, Option<u64>)>> {
     if dir.as_os_str() == PORTABLE {
-        return Some(portable_devices().into_iter().map(|n| (n, true)).collect());
+        return Some(portable_devices().into_iter().map(|n| (n, true, None)).collect());
     }
     let it = ITEMS.with_borrow(|m| m.get(dir).cloned()).or_else(|| { portable_devices(); ITEMS.with_borrow(|m| m.get(dir).cloned()) })?;
     unsafe {
@@ -137,9 +178,88 @@ pub fn portable_rows(dir: &PathBuf) -> Option<Vec<(String, bool)>> {
             let shown = name_of(c, SIGDN_NORMALDISPLAY)?;
             use windows::Win32::System::SystemServices::SFGAO_FOLDER;
             let folder = c.GetAttributes(SFGAO_FOLDER).is_ok_and(|a| a.0 & SFGAO_FOLDER.0 != 0);
+            let size = if folder { None } else { item_size(c) };
             ITEMS.with_borrow_mut(|m| m.insert(dir.join(&shown), c.clone()));
-            Some((shown, folder))
+            Some((shown, folder, size))
         }).collect())
+    }
+}
+
+#[test]
+fn item_size_reads_system_size_for_files() {
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    unsafe { OleInitialize(None).unwrap() };
+    let path = std::env::temp_dir().join(format!("winrust-portable-size-{}.bin", std::process::id()));
+    std::fs::write(&path, [0u8; 345]).unwrap();
+    let got = super::fileop::item(&path).ok().and_then(|it| unsafe { item_size(&it) });
+    let _ = std::fs::remove_file(&path);
+    unsafe { OleUninitialize() };
+    assert_eq!(got, Some(345));
+}
+
+/// Apartment-agnostic shell item identifier for marshaling cached portable (MTP) items to a background STA worker.
+pub struct PortablePidl(*mut ITEMIDLIST);
+unsafe impl Send for PortablePidl {}
+impl Drop for PortablePidl {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { CoTaskMemFree(Some(self.0 as *const c_void)) }; }
+    }
+}
+
+/// Captures PIDLs on the UI thread for any portable paths in `paths` or `dest` so a background STA worker can bind them.
+pub fn marshal_portable(paths: &[PathBuf], dest: &PathBuf) -> Vec<(PathBuf, PortablePidl)> {
+    let mut out = Vec::new();
+    for p in paths.iter().chain(std::iter::once(dest)) {
+        if !is_portable(p) || out.iter().any(|(seen, _)| seen == p) { continue; }
+        let Some(it) = ITEMS.with_borrow(|m| m.get(p).cloned()) else { continue };
+        if let Ok(pidl) = unsafe { SHGetIDListFromObject(&it) } {
+            out.push((p.clone(), PortablePidl(pidl)));
+        }
+    }
+    out
+}
+
+/// Keeps worker-thread `IShellItem` entries alive for the duration of a background transfer and drops them before `OleUninitialize`.
+pub struct PortableScope(Vec<PathBuf>);
+impl Drop for PortableScope {
+    fn drop(&mut self) {
+        ITEMS.with_borrow_mut(|m| {
+            for p in &self.0 { m.remove(p); }
+        });
+    }
+}
+
+/// Registers marshaled portable PIDLs in the calling STA thread's `ITEMS` map.
+pub fn enter_portable(pidls: Vec<(PathBuf, PortablePidl)>) -> PortableScope {
+    let mut keys = Vec::with_capacity(pidls.len());
+    for (path, pidl) in pidls {
+        if let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidl.0) } {
+            ITEMS.with_borrow_mut(|m| { m.insert(path.clone(), item); });
+            keys.push(path);
+        }
+    }
+    PortableScope(keys)
+}
+
+/// Opens the Windows Shell Properties dialog for a portable (MTP) device or item.
+pub fn portable_properties(h: *mut c_void, p: &PathBuf) -> Result<()> {
+    let it = ITEMS.with_borrow(|m| m.get(p).cloned())
+        .or_else(|| { portable_device_list(); ITEMS.with_borrow(|m| m.get(p).cloned()) })
+        .ok_or_else(Error::empty)?;
+    unsafe {
+        let pidl = SHGetIDListFromObject(&it)?;
+        let mut ei = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd: HWND(h),
+            lpVerb: w!("properties"),
+            lpIDList: pidl as *mut c_void,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let r = ShellExecuteExW(&mut ei);
+        CoTaskMemFree(Some(pidl as *const c_void));
+        r
     }
 }
 

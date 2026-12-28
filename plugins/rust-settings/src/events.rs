@@ -31,7 +31,7 @@ pub(crate) unsafe fn on_wheel(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             GetClientRect(hwnd, &mut rc);
             let step = fx::FX.with_borrow_mut(|f| f.wheel_by(delta, sidebar::NAV_H));
             APP.with_borrow_mut(|a| {
-                let max = sidebar::max_scroll(sidebar::entries(&a.pages, &a.nav_query).len(), rc.bottom * 96 / a.dpi.max(1));
+                let max = sidebar::max_scroll(&sidebar::entries(&a.pages, &a.nav_query), rc.bottom * 96 / a.dpi.max(1));
                 a.nav_scroll = (a.nav_scroll + step).clamp(0, max);
                 a.nav_hover = None;
             });
@@ -39,6 +39,8 @@ pub(crate) unsafe fn on_wheel(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let by = fx::FX.with_borrow_mut(|f| f.wheel(delta));
             APP.with_borrow_mut(|a| a.hover = None);
             clamp_scroll(hwnd, by);
+            draw::invalidate_scroll(hwnd);
+            return 0;
         }
         InvalidateRect(hwnd, null(), 0);
         0
@@ -106,7 +108,7 @@ pub(crate) unsafe fn on_refresh_timer(hwnd: HWND) -> LRESULT {
             wifi::scan(); // about every 32 s; the result arrives as an event
         }
         if (page == BT_PAGE && !home) || n % 8 == 0 {
-            bt::refresh(ping);
+            bt::poll(ping);
         }
         if page == NET_PAGE && !home && n % 2 == 0 {
             hotspot::poll(ping);
@@ -148,7 +150,7 @@ pub(crate) unsafe fn on_lbuttonup(hwnd: HWND) -> LRESULT {
                 let others: Vec<_> = mons.iter().enumerate().filter(|(j, _)| *j != d.idx).map(|(_, m)| *m).collect();
                 let (x, y) = display::snap(d.cur.0, d.cur.1, m.w, m.h, &others);
                 if (x, y) != (m.x, m.y) && !display::move_monitor(d.idx, x, y) {
-                    APP.with_borrow_mut(|a| a.msg = Some(t!("Windows не приняла такое расположение", "Windows did not accept that arrangement", ar: "لم يقبل Windows هذا الترتيب", ja: "Windows がその配置を受け付けませんでした", pt: "O Windows não aceitou essa disposição", zh: "Windows 未接受该排列", es: "Windows no aceptó esa disposición", de: "Windows hat diese Anordnung nicht akzeptiert", fr: "Windows n’a pas accepté cette disposition", tr: "Windows bu ekran düzenini kabul etmedi", tw: "Windows 未接受該排列方式", uk: "Windows не прийняла таке розташування").into()));
+                    APP.with_borrow_mut(|a| a.msg = Some(t!("Windows не приняла такое расположение", "Windows did not accept that arrangement", ar: "لم يقبل Windows هذا الترتيب", ja: "Windows がその配置を受け付けませんでした", pt: "O Windows não aceitou essa disposição", zh: "Windows 未接受该排列", es: "Windows no aceptó esa disposición", de: "Windows hat diese Anordnung nicht akzeptiert", fr: "Windows n’a pas accepté cette disposition", tr: "Windows bu ekran düzenini kabul etmedi", tw: "Windows 未接受該排列方式", uk: "Windows не прийняла таке розташування", pl: "Windows nie zaakceptował tego układu").into()));
                 }
             } else {
                 if APP.with_borrow(|a| a.pending == 0) { display::select_monitor(d.idx); bright::refresh(ping); } // a click picks the display the rows below act on

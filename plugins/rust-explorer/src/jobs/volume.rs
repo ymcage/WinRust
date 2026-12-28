@@ -2,38 +2,19 @@ use super::*;
 use super::copy::{Copied, CopyError, copy_now};
 use super::walk::{JobError, JobProduct, spawn};
 use crate::exact as fs;
-use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU8, AtomicU32, Ordering::Relaxed}}};
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering::Relaxed}}};
 use winrust_common::{t};
 use crate::in_use;
 use crate::undo::UndoAction;
 
 // ---------- copying ----------
 
-pub(super) static SEEK_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26]; // 0 unknown, 1 SSD, 2 spinning HDD
-static DEVICE_CACHE: [AtomicU32; 26] = [const { AtomicU32::new(u32::MAX) }; 26]; // physical disk number per drive letter
+// Lock-free atomic fast-path in front of `common::storage` for hot UI/listing `seek_penalty` checks;
+// invalidated together with `common::storage::clear_cache()` on `WM_DEVICECHANGE` (0 unknown, 1 SSD, 2 HDD).
+pub(super) static SEEK_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26];
 
-/// Opens `\\.\X:` for a device query (no read/write access needed).
-fn open_volume(slot: usize) -> Option<windows_sys::Win32::Foundation::HANDLE> {
-    use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
-    let letter = (b'A' + slot as u8) as char;
-    let dev: Vec<u16> = format!(r"\\.\{letter}:").encode_utf16().chain([0]).collect();
-    unsafe {
-        let h = CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
-        (h != INVALID_HANDLE_VALUE).then_some(h)
-    }
-}
-
-pub(super) fn drive_slot(p: &Path) -> Option<usize> {
-    use std::path::{Component, Prefix};
-    let b = match p.components().next()? {
-        Component::Prefix(pre) => match pre.kind() {
-            Prefix::Disk(b) | Prefix::VerbatimDisk(b) => b,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let u = b.to_ascii_uppercase();
-    u.is_ascii_uppercase().then(|| (u - b'A') as usize)
+pub(crate) fn drive_slot(p: &Path) -> Option<usize> {
+    winrust_common::storage::drive_letter_for_path(p).map(|c| (c as u8 - b'A') as usize)
 }
 
 /// Drops cached seek-penalty results (e.g. when drives arrive or leave).
@@ -41,34 +22,31 @@ pub(crate) fn clear_seek_cache() {
     for c in &SEEK_CACHE {
         c.store(0, Relaxed);
     }
-    for c in &DEVICE_CACHE {
-        c.store(u32::MAX, Relaxed);
-    }
+    winrust_common::storage::clear_cache();
 }
 
 /// Whether the volume is spinning: Some(true) HDD, Some(false) SSD, None when the probe could not tell
 /// (not a drive letter, or the device query was refused).
 fn seek_probe(p: &Path) -> Option<bool> {
-    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::*};
+    use winrust_common::storage::MediaKind;
     let slot = drive_slot(p)?;
     match SEEK_CACHE[slot].load(Relaxed) {
         1 => return Some(false),
         2 => return Some(true),
         _ => {}
     }
-    let h = open_volume(slot)?;
-    let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
-    let mut d: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    let mut n = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q as *const _ as _, size_of::<STORAGE_PROPERTY_QUERY>() as u32, &mut d as *mut _ as _, size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32, &mut n, std::ptr::null_mut()) != 0
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-    if !ok {
-        return None;
+    let letter = (b'A' + slot as u8) as char;
+    match winrust_common::storage::cached_volume_profile(letter).media {
+        MediaKind::Hdd => {
+            SEEK_CACHE[slot].store(2, Relaxed);
+            Some(true)
+        }
+        MediaKind::Ssd | MediaKind::Nvme => {
+            SEEK_CACHE[slot].store(1, Relaxed);
+            Some(false)
+        }
+        MediaKind::UnknownConservative => None,
     }
-    SEEK_CACHE[slot].store(if d.IncursSeekPenalty { 2 } else { 1 }, Relaxed);
-    Some(d.IncursSeekPenalty)
 }
 
 /// Whether the volume of `p` is a spinning disk (seeking costs time: avoid parallel I/O and background tree walks).
@@ -78,24 +56,27 @@ pub(crate) fn seek_penalty(p: &Path) -> bool {
 
 /// The physical disk behind the drive letter of `p` (two partitions of one disk share their bandwidth).
 fn physical_disk(p: &Path) -> Option<u32> {
-    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::*};
+    winrust_common::storage::disk_number_for_path(p)
+}
+
+/// The physical disks behind the drive letter of `p`. A volume that spans several dynamic disks has them all here, and no
+/// answer to the two queries above. None unless it is a fixed drive.
+fn disks_of(p: &Path) -> Option<Vec<u32>> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     let slot = drive_slot(p)?;
-    let cached = DEVICE_CACHE[slot].load(Relaxed);
-    if cached != u32::MAX {
-        return Some(cached);
-    }
-    let h = open_volume(slot)?;
-    let mut d: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
-    let mut n = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, std::ptr::null(), 0, &mut d as *mut _ as _, size_of::<STORAGE_DEVICE_NUMBER>() as u32, &mut n, std::ptr::null_mut()) != 0
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
-    if !ok {
-        return None;
-    }
-    DEVICE_CACHE[slot].store(d.DeviceNumber, Relaxed);
-    Some(d.DeviceNumber)
+    let root = [b'A' as u16 + slot as u16, b':' as u16, b'\\' as u16, 0];
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 { return None; } // DRIVE_FIXED
+    winrust_common::storage::physical_disks_for_path(p)
+}
+
+/// Both lists are known and have no disk in common.
+fn apart(a: Option<&[u32]>, b: Option<&[u32]>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !a.iter().any(|d| b.contains(d)))
+}
+
+/// Whether two paths are known to be on different physical disks.
+pub(super) fn separate_disks(a: &Path, b: &Path) -> bool {
+    apart(disks_of(a).as_deref(), disks_of(b).as_deref())
 }
 
 /// How many copy/delete threads the disks can take without starving the rest of the machine: one at a time on a
@@ -159,9 +140,11 @@ fn copied_step(high: &mut u64, done: i64) -> u64 {
 }
 
 /// CopyFileExW; big files without the cache (faster for them, and they do not push everything else out of memory).
-/// Only on separate SSDs (`unbuffered`): on a spinning disk unbuffered I/O makes the head seek between the small
-/// alternating reads of the source and writes of the copy, cutting a same-disk copy to ~58 MB/s where the cached
-/// copy reaches ~120 MB/s (and a read-a-big-block-then-write-it loop ~140 MB/s).
+/// Only between separate disks (`unbuffered`). Within one spinning disk unbuffered I/O makes the head seek between the small
+/// alternating reads of the source and writes of the copy, cutting the copy to ~58 MB/s where the cached one reaches
+/// ~120 MB/s (and a read-a-big-block-then-write-it loop ~140 MB/s) (#1279). From an SSD to a volume on two spinning disks,
+/// with a worker in background mode and another program reading the SSD without a pause, the cached copy of 7.7 GB was at
+/// 2 % or less after 78 s; the unbuffered one was done in 28 to 60 s.
 pub(super) fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: &Progress) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, CopyFileExW};
     unsafe extern "system" fn cb(_total: i64, done: i64, _st: i64, _sd: i64, _id: u32, _r: u32, _s: *mut core::ffi::c_void, _d: *mut core::ffi::c_void, data: *const core::ffi::c_void) -> u32 {
@@ -202,7 +185,8 @@ pub(super) fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: 
 
 pub(super) fn copy_product(result: Result<Copied, CopyError>, cut: Option<u32>) -> Result<JobProduct, JobError> {
     let pairs = match result {
-        Ok(Copied::Done(pairs)) => pairs,
+        Ok(Copied::Copies(items)) => return Ok(if items.is_empty() { JobProduct::None } else { JobProduct::Undo(UndoAction::Copy(items)) }),
+        Ok(Copied::Moved(pairs)) => pairs,
         Ok(Copied::Cancelled) => return Ok(JobProduct::Invalidate), // the destination was rolled back, the list just refreshes
         Ok(Copied::PartiallyMoved(moved)) => return Ok(JobProduct::Undo(UndoAction::Move(moved))), // the items already moved stay undoable
         Err(e) if !e.moved.is_empty() => return Ok(JobProduct::Partial(UndoAction::Move(e.moved), e.message, e.invalidate_undo)),
@@ -211,7 +195,7 @@ pub(super) fn copy_product(result: Result<Copied, CopyError>, cut: Option<u32>) 
     if pairs.is_empty() { return Ok(JobProduct::None); }
     Ok(match cut {
         Some(seq) => JobProduct::Moved(UndoAction::Move(pairs), seq),
-        None => JobProduct::Undo(UndoAction::Copy(pairs)),
+        None => JobProduct::Undo(UndoAction::Move(pairs)),
     })
 }
 
@@ -219,13 +203,31 @@ pub(super) fn copy_product(result: Result<Copied, CopyError>, cut: Option<u32>) 
 /// drives: the sources go away only when every file arrived.
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: Option<u32>) -> bool {
     let then_delete = cut.is_some();
-    let what = if then_delete { t!("Перемещение", "Moving", ar: "جارٍ النقل", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення") } else { t!("Копирование", "Copying", ar: "جارٍ النسخ", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", uk: "Копіювання") }.to_string();
+    let what = if then_delete { t!("Перемещение", "Moving", ar: "جارٍ النقل", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення", pl: "Przenoszenie") } else { t!("Копирование", "Copying", ar: "جارٍ النسخ", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", uk: "Копіювання", pl: "Kopiowanie") }.to_string();
     spawn(h, what, move |p| copy_product(copy_now(&from, &to, then_delete, p), cut))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::copied_step;
+    use super::{apart, copied_step, separate_disks};
+    use std::path::Path;
+
+    #[test]
+    fn disks_are_apart_only_when_both_lists_are_known_and_share_none() {
+        assert!(apart(Some(&[0]), Some(&[1])));
+        assert!(apart(Some(&[0]), Some(&[4, 5])), "a volume on two disks");
+        assert!(!apart(Some(&[1]), Some(&[1])));
+        assert!(!apart(Some(&[5, 6]), Some(&[4, 5])), "one disk in common");
+        assert!(!apart(None, Some(&[1])) && !apart(Some(&[1]), None) && !apart(None, None), "unknown");
+        assert!(!apart(Some(&[]), Some(&[1])) && !apart(Some(&[1]), Some(&[])), "nothing listed");
+    }
+
+    #[test]
+    fn one_volume_or_a_share_does_not_count_as_separate_disks() {
+        let (here, share) = (std::env::temp_dir(), Path::new(r"\\server\share"));
+        assert!(!separate_disks(&here, &here.join("sub")));
+        assert!(!separate_disks(&here, share) && !separate_disks(share, &here));
+    }
 
     #[test]
     fn copied_step_counts_growth_only_and_never_underflows() {
