@@ -1,5 +1,5 @@
 use crate::autostart::{
-    AUTOSTART_DONE, autostart, claim_autostart, expected_autostart, fallback_commands, same_session, store,
+    AUTOSTART_DONE, Entry, autostart, claim_autostart, expected_autostart, fallback_commands, same_session, store,
     missing_autostart, record_running, session_value, start_night_light,
 };
 use crate::overlay_boot::{Handoff, claim_supervisor, desktop_window, start_topbar_fast};
@@ -8,13 +8,14 @@ use crate::schedule;
 use crate::shell::{bar_running, bar_up, dir, find_exe, find_explorer_exe, hotkey_loop, log, watch_stray_windows};
 use crate::{NO_WINDOW, quiet};
 use std::{
+    collections::HashSet,
     os::windows::process::CommandExt,
     path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
-use winrust_common::reg;
+use winrust_common::{reg, startup::apps::Task};
 
 /// `rs-shell --overlay`: runs next to explorer.exe, which stays the real shell (Win+D / Win+E / wallpaper / Run keys are
 /// its job). Starts topbar and the rust-explorer desktop on top of it and keeps the bar alive. Started from the user's
@@ -134,7 +135,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         (Vec::new(), Vec::new())
     };
     let mut pending = if replace && !session_value(AUTOSTART_DONE) { store::enabled() } else { vec![] };
-    let mut seen_procs = std::collections::HashSet::new();
+    let mut seen_procs = HashSet::new();
     loop {
         // Poll every second until the handoff so the bar and the desktop only need ~3 s of stable checks before
         // Explorer is ended; after that the slower 3 s watch is enough.
@@ -167,12 +168,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
                     let mut res: usize = 0;
                     unsafe { SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 1000, &mut res) };
                 }
-                let markers = claim_autostart();
-                log(&format!("autostart markers: {markers:?}"));
-                let processes = winrust_common::proc::list();
-                record_running(&mut seen_procs, &processes);
-                store::observe(&mut pending, &processes);
-                let missing_cmds = fallback_commands(std::mem::take(&mut list), &seen_procs, markers);
+                let missing_cmds = claim_missed(&mut list, &mut seen_procs, &mut pending);
                 if !pending.is_empty() {
                     start_app_runtime();
                     runtime_check = Some(Instant::now());
@@ -218,12 +214,19 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         misses += 1;
         if misses < 2 || still_starting(*missing.get_or_insert_with(Instant::now), Instant::now(), bar_running) { continue; }
         if !bar.allow(Instant::now()) {
-            // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop
+            // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop.
+            // Without a handoff nobody has started the user's programs, and an Explorer started next to our desktop is no
+            // shell and never does. Claimed before it starts, so that it cannot start them a second time. RunOnce entries
+            // stay for the next sign-in: they run on a thread that the exit below would cut off.
+            let missed = if replace && !killed { claim_missed(&mut list, &mut seen_procs, &mut pending) } else { Vec::new() };
             restore_and_exit(
                 replace,
                 || { let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status(); },
                 start_shell_explorer,
-                || log("overlay: topbar keeps dying, system shell restored"),
+                || {
+                    log("overlay: topbar keeps dying, system shell restored");
+                    store::replay(missed, pending); // on this thread: the exit waits for it
+                },
                 std::process::exit,
             );
         }
@@ -231,6 +234,16 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         start_topbar_fast();
         misses = 0;
     }
+}
+
+/// Takes over this session's autostart: what Explorer has not started of `list`, and `pending` without what already runs.
+fn claim_missed(list: &mut Vec<Entry>, seen: &mut HashSet<String>, pending: &mut Vec<Task>) -> Vec<Entry> {
+    let markers = claim_autostart();
+    log(&format!("autostart markers: {markers:?}"));
+    let processes = winrust_common::proc::list();
+    record_running(seen, &processes);
+    store::observe(pending, &processes);
+    fallback_commands(std::mem::take(list), seen, markers)
 }
 
 /// Restores the taskbar (and Explorer when replaced) and exits the process so `hotkey_loop()` does not stay alive (#2725).

@@ -1,4 +1,4 @@
-use crate::autostart::{autostart, claim_autostart, launch};
+use crate::autostart::{autostart, claim_autostart, launch, same_session};
 use crate::overlay::{start_app_runtime, start_shell_explorer};
 use crate::restarts::{Restarts, still_starting};
 use crate::{NO_WINDOW, quiet};
@@ -43,8 +43,13 @@ pub(crate) fn find_explorer_exe() -> Option<PathBuf> {
 
 pub(crate) fn bar_up() -> bool { unsafe { !FindWindowW(wide("topbar").as_ptr(), std::ptr::null()).is_null() } }
 
-/// The bar's program runs in this session, with its window or before it: it holds this mutex from its start to its end.
-pub(crate) fn bar_running() -> bool { mutex_held(r"Local\topbar-single") }
+/// The bar's program runs in this session, with its window or before it: it holds this mutex until its end. At a busy sign-in
+/// it can take 10 s and more before it gets as far as the mutex, so its process counts too.
+pub(crate) fn bar_running() -> bool { mutex_held(r"Local\topbar-single") || bar_process(&winrust_common::proc::list(), same_session) }
+
+fn bar_process(processes: &[(u32, String)], ours: impl Fn(u32) -> bool) -> bool {
+    processes.iter().any(|(pid, name)| name.eq_ignore_ascii_case("topbar.exe") && ours(*pid))
+}
 
 fn mutex_held(name: &str) -> bool {
     use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError}, System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE}};
@@ -260,6 +265,14 @@ pub(crate) fn supervise() {
 mod tests {
     use super::*;
     use winrust_common::shortcuts::{Action, NONE};
+
+    #[test]
+    fn a_bar_without_its_mutex_yet_counts_only_in_this_session() {
+        let list = [(7, "TopBar.exe".to_string()), (8, "explorer.exe".to_string())];
+        assert!(bar_process(&list, |pid| pid == 7));
+        assert!(!bar_process(&list, |pid| pid == 8), "another user's bar is not ours");
+        assert!(!bar_process(&list[1..], |_| true));
+    }
 
     #[test]
     fn a_hotkey_explorer_still_holds_is_retried_until_it_takes() {
