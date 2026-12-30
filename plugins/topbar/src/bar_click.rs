@@ -87,9 +87,14 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
         TOOLS => {}
         GEAR => {
             AllowSetForegroundWindow(u32::MAX); // else it opens behind the window in front
-            match winrust_settings().map(|exe| i18n::launch::program(&exe.to_string_lossy())) {
-                Some(true) => {}
-                _ => bar_settings(),
+            // our custom: the "Win+I opens -> Windows Settings" choice covers the gear too, not only ms-settings: links
+            if winrust_common::settings::native() {
+                open(&wide("ms-settings:"));
+            } else {
+                match winrust_settings().map(|exe| i18n::launch::program(&exe.to_string_lossy())) {
+                    Some(true) => {}
+                    _ => bar_settings(),
+                }
             }
         }
         TAPP..=-900 => {
