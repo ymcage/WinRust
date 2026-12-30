@@ -30,10 +30,12 @@ pub(crate) unsafe fn paint(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, scrol
     let (snap, d) = (SNAP.with_borrow(Arc::clone), DISP.with_borrow(Disp::clone));
     let (level, bt, wu) = (bright::level(), bt::state(), wu::state());
     let lit_k = fx::FX.with_borrow_mut(|f| f.row_hover(a.hover));
-    let night = fx::FX.with_borrow_mut(|f| f.knob(usize::MAX, d.night));
+    let night = d.night.map(|on| fx::FX.with_borrow_mut(|f| f.knob(usize::MAX, on)));
     let on = |r: &RECT| place(r, cw, a.dpi, scroll);
     let visible = |r: &RECT| r.bottom > p(HEAD) && r.top < ch;
-    let label = |page: usize, want: &dyn Fn(&Row) -> bool| a.pages[page].rows.iter().find(|r| want(r)).and_then(find::label).unwrap_or_default();
+    let label = |page: usize, want: &dyn Fn(&Row) -> bool| {
+        a.pages[page].rows.iter().find(|r| want(match r { Row::Hint(row, _) => row, _ => r })).and_then(find::label).unwrap_or_default()
+    };
     let above = |r: RECT, dy: i32| RECT { top: r.top - p(dy), bottom: r.top - p(dy) + p(20), ..r };
     let white = rgb(255, 255, 255);
     let icon = |page: usize| if t.themed { mix(t.fg, t.accent, 0.22) } else if t.square { t.accent } else if t.light { ICONS[page].1 } else { mix(ICONS[page].1, white, 0.35) };
@@ -85,7 +87,7 @@ pub(crate) unsafe fn paint(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, scrol
                     Part::Hz(k) => {
                         let hz = d.rates[d.segs[k]];
                         if k == 0 {
-                            let band = RECT { right: r.left + p(lay.cards[0].right - lay.cards[0].left - 2 * PAD), ..r };
+                            let band = RECT { right: r.left + p(lay.cards[lay.display_card].right - lay.cards[lay.display_card].left - 2 * PAD), ..r };
                             glass::field(g, band, t, rd(16), 0.0);
                             ink.body(13.5, label(0, &|r| matches!(r, Row::Cycle(_, _, Op::Hz))), above(band, 24), mix(t.dim, t.fg, 0.6), DT_LEFT);
                         } else {
@@ -104,8 +106,8 @@ pub(crate) unsafe fn paint(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, scrol
                         if cur { ink.bold(13.5, &s, r, t.fg, DT_CENTER) } else { ink.body(13.5, &s, r, mix(t.dim, t.fg, 0.4), DT_CENTER) }
                     }
                     Part::Night => {
-                        ink.body(13.5, label(0, &|r| matches!(r, Row::Cycle(_, _, Op::Night))), r, t.fg, DT_LEFT);
-                        glass::switch(g, r.right, (r.top + r.bottom) / 2, Some(night), t, a.dpi, true);
+                        ink.body(13.5, label(0, &|r| matches!(r, Row::Switch(_, _, Op::Night))), r, t.fg, DT_LEFT);
+                        glass::switch(g, r.right, (r.top + r.bottom) / 2, night, t, a.dpi, true);
                         glass::fill_rounded_on(g, RECT { top: r.bottom + p(8), bottom: r.bottom + p(8) + 1, ..r }, t.fg, 0.12, 0);
                     }
                     Part::Res => {
@@ -208,7 +210,35 @@ pub(crate) unsafe fn paint(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, scrol
                             ink.body(13.5, &a.pages[page].title, tr, t.fg, DT_LEFT);
                         }
                     }
+                    Part::DismissNew => {
+                        let s = whats_new::dismiss_label();
+                        let btn = RECT { left: (r.right - p(24) - text_width(mem, a.fonts[0], s)).max(r.left), ..r };
+                        glass::field(g, btn, t, rd(14), lit);
+                        ink.body(12.5, s, btn, if lit > 0.0 { t.fg } else { t.dim }, DT_CENTER);
+                    }
+                    Part::NewItem(k) => {
+                        if let Some(entry) = whats_new::active_entry(k) {
+                            glass::field(g, r, t, rd(14), lit);
+                            ink.icon(15.0, ICONS[entry.page].0, RECT { right: r.left + p(34), ..r }, icon(entry.page), DT_CENTER);
+                            let chip = whats_new::new_chip_label();
+                            let cw_chip = (text_width(mem, a.fonts[3], chip) + p(14)).min(p(72));
+                            let chip_r = RECT { left: r.right - p(24) - cw_chip, top: r.top + p(9), right: r.right - p(24), bottom: r.bottom - p(9) };
+                            let title_r = RECT { left: r.left + p(36), right: (chip_r.left - p(8)).max(r.left + p(36)), ..r };
+                            ink.body(13.0, whats_new::entry_title(entry.target), title_r, t.fg, DT_LEFT);
+                            if chip_r.left > r.left + p(52) {
+                                glass::fill_rounded_on(g, chip_r, t.accent, if t.light { 0.16 } else { 0.24 }, rd(10));
+                                ink.bold(11.0, chip, chip_r, t.accent, DT_CENTER);
+                            }
+                            ink.icon(11.0, "\u{E76C}", RECT { right: r.right - p(10), ..r }, mix(t.dim, t.accent, lit), DT_RIGHT);
+                        }
+                    }
                 }
+            }
+            if let Some(c) = lay.new_card.as_ref().map(on).filter(visible) {
+                let dw = p(128).min((c.right - c.left - p(2 * PAD)) / 3).max(p(48));
+                let hr = RECT { left: c.left + p(PAD), top: c.top + p(8), right: c.right - p(PAD) - dw, bottom: c.top + p(36) };
+                ink.icon(15.0, "\u{E734}", RECT { right: hr.left + p(18), ..hr }, t.accent, DT_LEFT);
+                ink.bold(14.5, &whats_new::card_title(), RECT { left: hr.left + p(24), ..hr }, t.fg, DT_LEFT);
             }
             if let Some(c) = lay.cards.last().map(on).filter(visible) {
                 ink.bold(14.5, t!("Безопасность и настройки", "Security & settings", ar: "الأمان والإعدادات", ja: "セキュリティと設定", pt: "Segurança e ajustes", zh: "安全与设置", cs: "Zabezpečení a nastavení", es: "Seguridad y ajustes", de: "Sicherheit und Einstellungen", fr: "Sécurité et réglages", tr: "Güvenlik ve ayarlar", tw: "安全性與設定", ko: "보안 및 설정", uk: "Безпека та налаштування", pl: "Zabezpieczenia i ustawienia"), RECT { left: c.left + p(PAD), top: c.top + p(8), right: c.right - p(PAD), bottom: c.top + p(36) }, t.fg, DT_LEFT);

@@ -45,25 +45,30 @@ fn portal_row() -> Row {
     )
 }
 
+fn connection_status_label() -> String {
+    t!(
+        "Состояние подключения…",
+        "Connection status…",
+        ar: "حالة الاتصال…",
+        ja: "接続の状態…",
+        pt: "Status da conexão…",
+        zh: "连接状态…",
+        cs: "Stav připojení…",
+        es: "Estado de la conexión…",
+        de: "Verbindungsstatus …",
+        fr: "État de la connexion…",
+        tr: "Bağlantı durumu…",
+        tw: "連線狀態…",
+        ko: "연결 상태…",
+        uk: "Стан підключення…",
+        pl: "Stan połączenia…"
+    )
+    .into()
+}
+
 fn adapter_status_row(guid: String, up: bool) -> Row {
     let label = if up {
-        t!(
-            "Состояние подключения…",
-            "Connection status…",
-            ar: "حالة الاتصال…",
-            ja: "接続の状態…",
-            pt: "Status da conexão…",
-            zh: "连接状态…",
-            cs: "Stav připojení…",
-            es: "Estado de la conexión…",
-            de: "Verbindungsstatus …",
-            fr: "État de la connexion…",
-            tr: "Bağlantı durumu…",
-            tw: "連線狀態…",
-            ko: "연결 상태…",
-            uk: "Стан підключення…",
-            pl: "Stan połączenia…"
-        )
+        connection_status_label()
     } else {
         t!(
             "Свойства адаптера…",
@@ -82,8 +87,9 @@ fn adapter_status_row(guid: String, up: bool) -> Row {
             uk: "Властивості адаптера…",
             pl: "Właściwości karty…"
         )
+        .into()
     };
-    Row::Item(label.into(), String::new(), Cmd::AdapterStatus(guid, up))
+    Row::Item(label, String::new(), Cmd::AdapterStatus(guid, up))
 }
 
 fn push_adapter_rows(rows: &mut Vec<Row>, adapters: Vec<net::Adapter>, expanded: Option<&str>) {
@@ -113,6 +119,23 @@ fn push_wifi_rows(rows: &mut Vec<Row>, networks: Vec<wifi::Net>, has_portal: boo
     }
 }
 
+/// The direct action for the active connection: Disconnect for each connected Wi-Fi network, otherwise the native
+/// connection status/properties dialog of the first connected Ethernet adapter (it has Disable and Properties).
+fn push_connection_rows(rows: &mut Vec<Row>, adapters: &[net::Adapter], networks: &[wifi::Net]) {
+    let connected: Vec<&wifi::Net> = networks.iter().filter(|n| n.connected).collect();
+    if !connected.is_empty() {
+        for n in connected {
+            rows.push(Row::Item(
+                t!("Отключиться от сети", "Disconnect from network", ar: "قطع الاتصال بالشبكة", ja: "ネットワークから切断", pt: "Desconectar da rede", zh: "断开网络连接", cs: "Odpojit od sítě", es: "Desconectarse de la red", de: "Vom Netzwerk trennen", fr: "Se déconnecter du réseau", tr: "Ağ bağlantısını kes", tw: "中斷網路連線", ko: "네트워크 연결 끊기", uk: "Відключитися від мережі", pl: "Rozłącz się z siecią").into(),
+                n.ssid.clone(),
+                Cmd::DisconnectWifi(n.clone()),
+            ));
+        }
+    } else if let Some(a) = adapters.iter().find(|a| !a.wifi && a.up && net::status::is_braced_guid(&a.guid)) {
+        rows.push(Row::Item(connection_status_label(), a.name.clone(), Cmd::AdapterStatus(a.guid.clone(), a.up)));
+    }
+}
+
 /// Adapters with their addresses, Wi-Fi on/off, the visible networks, then the system pages for VPN and proxy.
 pub(crate) fn network_rows() -> Vec<Row> {
     let Some(data) = netdata::get() else {
@@ -123,6 +146,7 @@ pub(crate) fn network_rows() -> Vec<Row> {
     let adapters = data.adapters;
     if !adapters.is_empty() {
         rows.push(Row::Header(t!("Подключения", "Connections", ar: "الاتصالات", ja: "接続", pt: "Conexões", zh: "连接", es: "Conexiones", de: "Verbindungen", fr: "Connexions", tr: "Bağlantılar", tw: "連線", uk: "Підключення", pl: "Połączenia").into()));
+        push_connection_rows(&mut rows, &adapters, &data.networks);
     }
     let multi_ad = adapters.len() > 1;
     let dns_hint = net::dns::selected_adapter_from(&adapters).map(|ad| net::dns::preset_hint(ad, !multi_ad));
@@ -223,10 +247,17 @@ pub(super) fn display_rows_for(monitors: usize, sensor: Option<bool>) -> Vec<Row
     }
     rows.extend([
         head(t!("Цвет", "Colour", ar: "اللون", ja: "色", pt: "Cor", zh: "颜色", es: "Color", de: "Farbe", fr: "Couleur", tr: "Renk", tw: "色彩", ko: "색상", uk: "Колір", pl: "Kolor")),
-        hinted(Row::Cycle(t!("Ночной свет", "Night light", ar: "الإضاءة الليلية", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線", ko: "야간 모드", uk: "Нічне світло", pl: "Tryb nocny").into(), ext::night_text, Op::Night), t!("Делает цвета теплее, снижая синий свет вечером", "Uses warmer colors to reduce blue light at night", ar: "يستخدم ألواناً أدفأ لتقليل الضوء الأزرق ليلاً", ja: "暖色にして夜間のブルーライトを抑えます", pt: "Usa cores mais quentes para reduzir a luz azul à noite", zh: "使用更暖的色调以减少夜间蓝光", cs: "Používá teplejší barvy pro omezení modrého světla v noci", es: "Usa colores más cálidos para reducir la luz azul por la noche", de: "Nutzt wärmere Farben, um blaues Licht nachts zu reduzieren", fr: "Utilise des couleurs plus chaudes pour réduire la lumière bleue la nuit", tr: "Gece mavi ışığı azaltmak için daha sıcak renkler kullanır", tw: "使用較暖的色調以減少夜間藍光", ko: "밤에 블루라이트를 줄이기 위해 따뜻한 색상을 사용합니다", uk: "Робить кольори теплішими, зменшуючи синє світло вночі", pl: "Używa cieplejszych kolorów, aby ograniczyć niebieskie światło w nocy")),
-        Row::Cycle(t!("Расписание ночного света", "Night light schedule", ar: "جدولة الإضاءة الليلية", ja: "夜間モードのスケジュール", pt: "Horário da luz noturna", zh: "夜间模式定时", cs: "Plán nočního světla", es: "Programación de la luz nocturna", de: "Nachtlicht-Zeitplan", fr: "Programmation de l’éclairage nocturne", tr: "Gece ışığı zamanlaması", tw: "夜間光線排程", ko: "야간 모드 일정", uk: "Розклад нічного світла", pl: "Harmonogram trybu nocnego").into(), ext::schedule_text, Op::NightSchedule),
+        hinted(Row::Switch(t!("Ночной свет", "Night light", cs: "Noční osvětlení", ar: "الإضاءة الليلية", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線", ko: "야간 모드", uk: "Нічне світло", pl: "Tryb nocny").into(), ext::night_on, Op::Night), t!("Делает цвета теплее, снижая синий свет вечером", "Uses warmer colors to reduce blue light at night", ar: "يستخدم ألواناً أدفأ لتقليل الضوء الأزرق ليلاً", ja: "暖色にして夜間のブルーライトを抑えます", pt: "Usa cores mais quentes para reduzir a luz azul à noite", zh: "使用更暖的色调以减少夜间蓝光", cs: "Používá teplejší barvy pro omezení modrého světla v noci", es: "Usa colores más cálidos para reducir la luz azul por la noche", de: "Nutzt wärmere Farben, um blaues Licht nachts zu reduzieren", fr: "Utilise des couleurs plus chaudes pour réduire la lumière bleue la nuit", tr: "Gece mavi ışığı azaltmak için daha sıcak renkler kullanır", tw: "使用較暖的色調以減少夜間藍光", ko: "밤에 블루라이트를 줄이기 위해 따뜻한 색상을 사용합니다", uk: "Робить кольори теплішими, зменшуючи синє світло вночі", pl: "Używa cieplejszych kolorów, aby ograniczyć niebieskie światło w nocy")),
+        night_strength_row(),
     ]);
+    if winrust_common::night_light::winrust_schedule() {
+        rows.push(Row::Cycle(t!("Расписание ночного света", "Night light schedule", ar: "جدولة الإضاءة الليلية", ja: "夜間モードのスケジュール", pt: "Horário da luz noturna", zh: "夜间模式定时", cs: "Plán nočního světla", es: "Programación de la luz nocturna", de: "Nachtlicht-Zeitplan", fr: "Programmation de l’éclairage nocturne", tr: "Gece ışığı zamanlaması", tw: "夜間光線排程", ko: "야간 모드 일정", uk: "Розклад нічного світла", pl: "Harmonogram trybu nocnego").into(), ext::schedule_text, Op::NightSchedule));
+    }
     rows
+}
+
+fn night_strength_row() -> Row {
+    Row::Slider(t!("Интенсивность", "Strength", ar: "الشدة", ja: "強さ", pt: "Intensidade", zh: "强度", cs: "Intenzita", es: "Intensidad", de: "Stärke", fr: "Intensité", tr: "Yoğunluk", tw: "強度", ko: "강도", uk: "Інтенсивність", pl: "Intensywność").into(), Dial::Night, None)
 }
 
 pub(crate) fn sound_rows() -> Vec<Row> {
@@ -366,8 +397,12 @@ mod tests {
         }
     }
 
+    fn wifi_net_on(connected: bool, iface: u128) -> wifi::Net {
+        wifi::Net { ssid: "Campus".into(), raw: b"Campus".to_vec(), quality: 80, connected, profile: Some("Campus".into()), sec: Some(wifi::Sec::Open), eap: None, iface: windows_sys::core::GUID::from_u128(iface) }
+    }
+
     fn wifi_net(connected: bool) -> wifi::Net {
-        wifi::Net { ssid: "Campus".into(), raw: b"Campus".to_vec(), quality: 80, connected, profile: Some("Campus".into()), sec: Some(wifi::Sec::Open), eap: None, iface: windows_sys::core::GUID::from_u128(1) }
+        wifi_net_on(connected, 1)
     }
 
     #[test]
@@ -393,6 +428,11 @@ mod tests {
         push_wifi_rows(&mut without_portal, vec![wifi_net(true), wifi_net(false)], false);
         assert_eq!(without_portal.len(), 2);
         assert!(without_portal.iter().all(|r| !matches!(r, Row::Item(_, _, Cmd::Portal))));
+    }
+
+    #[test]
+    fn night_light_strength_uses_a_slider() {
+        assert!(matches!(night_strength_row(), Row::Slider(_, Dial::Night, ..)));
     }
 
     #[test]
@@ -431,5 +471,41 @@ mod tests {
         let mut expanded_bad = vec![];
         push_adapter_rows(&mut expanded_bad, vec![bad_guid], Some("Net"));
         assert!(expanded_bad.iter().all(|r| !matches!(r, Row::Item(_, _, Cmd::AdapterStatus(..)))));
+    }
+
+    #[test]
+    fn connection_rows_disconnect_wifi_else_open_ethernet_status() {
+        // A connected Wi-Fi network gets a Disconnect row with its SSID and that adapter's GUID, even with Ethernet up.
+        let mut rows = vec![];
+        push_connection_rows(&mut rows, &[adapter(true, true, Some(true)), adapter(false, true, Some(true))], &[wifi_net_on(true, 7)]);
+        assert_eq!(rows.len(), 1);
+        let want7 = windows_sys::core::GUID::from_u128(7);
+        assert!(matches!(&rows[0], Row::Item(_, ssid, Cmd::DisconnectWifi(n)) if ssid == "Campus" && n.connected && n.ssid == "Campus" && wifi::same_iface(&n.iface, &want7)));
+
+        // Two adapters connected to the same SSID give one row per adapter, each with its own GUID.
+        let (want1, want2) = (windows_sys::core::GUID::from_u128(1), windows_sys::core::GUID::from_u128(2));
+        let mut rows = vec![];
+        push_connection_rows(&mut rows, &[adapter(true, true, Some(true))], &[wifi_net_on(true, 1), wifi_net_on(true, 2)]);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0], Row::Item(_, _, Cmd::DisconnectWifi(n)) if wifi::same_iface(&n.iface, &want1)));
+        assert!(matches!(&rows[1], Row::Item(_, _, Cmd::DisconnectWifi(n)) if wifi::same_iface(&n.iface, &want2)));
+
+        // Without connected Wi-Fi, a wired connection opens the native status/properties dialog.
+        let mut rows = vec![];
+        push_connection_rows(&mut rows, &[adapter(false, true, Some(true))], &[wifi_net(false)]);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], Row::Item(label, name, Cmd::AdapterStatus(g, true)) if label == "Состояние подключения…" && name == "Net" && g == "{00000000-0000-0000-0000-000000000001}"));
+
+        // Ethernet with a non-GUID adapter id is not offered as a dead status row.
+        let mut bad = adapter(false, true, Some(true));
+        bad.guid = "not-a-guid".into();
+        let mut rows = vec![];
+        push_connection_rows(&mut rows, &[bad], &[]);
+        assert!(rows.is_empty());
+
+        // No active connection: no action rows.
+        let mut rows = vec![];
+        push_connection_rows(&mut rows, &[adapter(false, false, None)], &[wifi_net(false)]);
+        assert!(rows.is_empty());
     }
 }
