@@ -123,19 +123,10 @@ pub(crate) unsafe fn nav_scroll(hwnd: HWND, by: i32) {
     if NAVSCROLL.replace(s) != s { InvalidateRect(hwnd, ptr::null(), 0); }
 }
 
-/// Keep This PC and its drives on screen when the pins would push them below
-/// the pane. They rejoin the scrolling list once it reaches them, so commands
-/// below the drives remain reachable. Very short panes scroll as one list,
-/// and so does a pane with open folders below its drives.
-pub(crate) fn docked_drives(rows: &[NavItem], height: i32, scroll: i32) -> Option<(usize, i32)> {
-    let first = rows.iter().position(|it| this_pc(&it.path))?;
-    let count = rows[first..].iter().position(|it| it.path.as_os_str() == MAPDRIVE)?;
-    if count <= 1 || rows[first..].iter().any(nav_tree::below) { return None; }
-    let top = height - sc(8) - rows[first..first + count].iter().map(nav_h).sum::<i32>();
-    if top < sc(8 + compact::cur().nav_row * 2) { return None; }
-    let normal = sc(8) - scroll + rows[..first].iter().map(nav_h).sum::<i32>();
-    (normal > top).then_some((first, top))
-}
+/// Where This PC and its drives are docked to the bottom of the pane: nowhere in this fork. Upstream docks them when the
+/// pins would push them below the pane, which hides pins until the window is tall enough; here Quick access always shows
+/// in full and the pane scrolls as one list. The callers stay as they are upstream, so that merges stay small.
+pub(crate) fn docked_drives(_rows: &[NavItem], _height: i32, _scroll: i32) -> Option<(usize, i32)> { None }
 
 /// Drawing, opening a folder and dropping files must all use the same visible rows.
 pub(crate) fn pane_rows(rows: &[NavItem], height: i32, scroll: i32) -> impl Iterator<Item = (usize, &NavItem, i32)> {
@@ -181,7 +172,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drives_keep_their_capacity_and_click_area_in_folders_and_this_pc() {
+    fn quick_access_shows_in_full_and_the_drives_follow_it() {
         let _guard = compact::TESTING.lock().unwrap_or_else(|e| e.into_inner());
         let row = |p: &str, cap| NavItem { path: p.into(), title: String::new(), glyph: "", cap, sec: None, tree: None };
         let mut rows: Vec<_> = (0..13).map(|_| row("pin", None)).collect();
@@ -189,26 +180,26 @@ mod tests {
             row("E:", Some((10, 10))), row(MAPDRIVE, None)]);
         for dpi in [96, 144, 168, 192] {
             set_dpi(dpi);
-            for dir in [THIS_PC, r"C:\", r"C:\Users", r"D:\Pictures"] {
-                ST.with_borrow_mut(|s| s.dir = dir.into());
-                let (view, drive, line) = (sc(490), sc(compact::cur().nav_drive), sc(compact::cur().nav_row));
-                assert_eq!(nav_h(&rows[14]), drive);
-                let (first, top) = docked_drives(&rows, view, 0).unwrap();
-                assert_eq!(first, 13);
-                assert_eq!(hit_row(&rows, view - 1, view, 0), None);
-                assert!(pane_rows(&rows, view, 0).filter(|(i, _, _)| *i < first).all(|(_, it, y)| y + nav_h(it) <= top));
-                assert_eq!(hit_row(&rows, top, view, 0), Some(13));
-                for k in 0..3 {
-                    let end = top + line + (k + 1) * drive;
-                    for y in [end - drive, end - 1] {
-                        assert_eq!(hit_row(&rows, y, view, 0), Some(14 + k as usize));
+            assert_eq!(nav_h(&rows[14]), sc(compact::cur().nav_drive));
+            let content = rows.iter().map(nav_h).sum::<i32>() + sc(16);
+            for view in [sc(140), sc(490), sc(900)] {
+                for scroll in [0, sc(60), (content - view).max(0)] {
+                    // every row stands right below the one before it, none is left out, and a click finds the row that is drawn
+                    let mut y = sc(8) - scroll;
+                    let shown: Vec<_> = pane_rows(&rows, view, scroll).map(|(i, _, top)| (i, top)).collect();
+                    let mut want = vec![];
+                    for (i, it) in rows.iter().enumerate() {
+                        let top = y;
+                        y += nav_h(it);
+                        if y <= 0 || top >= view { continue; }
+                        want.push((i, top));
+                        for at in [top.max(0), (y - 1).min(view - 1)] { assert_eq!(hit_row(&rows, at, view, scroll), Some(i)); }
                     }
+                    assert_eq!(shown, want, "dpi {dpi}, view {view}, scroll {scroll}");
                 }
-                let scroll = rows.iter().map(nav_h).sum::<i32>() + sc(16) - view;
-                assert_eq!(hit_row(&rows, view - sc(9), view, scroll), Some(17));
-                assert_eq!(docked_drives(&rows, sc(140), 0), None);
-                assert_eq!(docked_drives(&rows, sc(900), 0), None);
             }
+            let view = sc(490);
+            assert_eq!(hit_row(&rows, view - sc(9), view, content - view), Some(17), "the last row can be scrolled to");
         }
         set_dpi(96);
     }
