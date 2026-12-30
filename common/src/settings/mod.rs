@@ -131,8 +131,9 @@ pub(crate) fn own_exe() -> Option<std::path::PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// `%APPDATA%\winrust-settings-native.txt`: when it exists, the `shell.open_settings` shortcut (Win+I by default) opens
-/// Windows' own Settings instead of rust-settings (the bar's "Win+I opens" choice). Buttons always open rust-settings.
+/// `%APPDATA%\winrust-settings-native.txt`: when it exists, the `shell.open_settings` shortcut (Win+I by default) and
+/// every Settings button open Windows' own Settings instead of rust-settings (the bar's "Win+I opens" choice).
+/// Our custom: upstream #4301 made the choice cover the shortcut only; here buttons follow it too, as before v0.9.1.
 fn native_marker() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("winrust-settings-native.txt"))
 }
@@ -165,7 +166,7 @@ pub fn native_uri(page: &str) -> &'static str {
     }
 }
 
-/// What opened a Settings address: only the configurable shortcut follows the "Win+I opens" choice (#3834).
+/// What opened a Settings address: the shortcut and the buttons both follow the "Win+I opens" choice (our custom; upstream #3834: shortcut only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
     Shortcut,
@@ -183,8 +184,7 @@ fn own_launch(
     launch: impl FnOnce(&std::path::Path, &[&str]) -> bool,
 ) -> bool {
     let wants_own = match trigger {
-        Trigger::Shortcut => !native,
-        Trigger::Button => true,
+        Trigger::Shortcut | Trigger::Button => !native,
         Trigger::Native => false,
     };
     let (true, Some(target)) = (wants_own, own_page(uri)) else {
@@ -199,7 +199,7 @@ fn own_launch(
     }
 }
 
-/// A Settings button or menu item: opens rust-settings for a page we own, Windows' Settings for the rest.
+/// A Settings button or menu item: opens rust-settings for a page we own unless Windows' Settings is chosen (our custom).
 /// A second call while the first still waits is harmless.
 pub fn open(uri: &str) {
     open_with(uri, Trigger::Button);
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn win_i_choice_applies_only_to_the_shortcut() {
+    fn win_i_choice_applies_to_the_shortcut_and_the_buttons() {
         let fake = PathBuf::from(r"C:\Program Files\rust-settings\rust-settings.exe");
         for native in [false, true] {
             let launched = |uri: &str, trigger: Trigger| {
@@ -371,8 +371,8 @@ mod tests {
                 });
                 (ok, seen)
             };
-            assert_eq!(launched("ms-settings:", Trigger::Button), (true, Some(Vec::new())), "buttons always open WinRust Settings");
-            assert_eq!(launched("ms-settings:display", Trigger::Button), (true, Some(vec!["display".into()])));
+            assert_eq!(launched("ms-settings:", Trigger::Button), (!native, (!native).then(Vec::new)), "buttons follow the choice too (our custom)");
+            assert_eq!(launched("ms-settings:display", Trigger::Button), (!native, (!native).then(|| vec!["display".into()])));
             assert_eq!(launched("ms-settings:", Trigger::Shortcut), (!native, (!native).then(Vec::new)));
             assert_eq!(launched("ms-settings:", Trigger::Native), (false, None), "open_native ignores the choice");
         }
