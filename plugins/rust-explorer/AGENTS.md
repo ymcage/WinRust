@@ -47,7 +47,7 @@ The file manager, Recycle Bin and desktop. `main.rs` wires modules, re-exports s
 | `progress/` | Windows 11 style file-operation progress dialog and `panel.rs`. |
 | `recycle/` | rust-explorer --bin: the Recycle Bin window (reads `$Recycle.Bin\<SID>\$I*`; `follow.rs`: the open window follows the bin). |
 | `rowicons/` | the icons of the file list (`mod.rs`, `queue.rs`): extension and per-file icons read on background threads and drained in coalesced UI slices, the row drawn last first. |
-| `sh/` | Shell COM integration: file ops, portable/MTP, clipboard/thumbs, context menu, drag-and-drop (`mod.rs`, `portable.rs`, `fileop.rs`, `rename_sink.rs`, `clip.rs`, `later.rs` = pictures Windows is still making (OneDrive), `menu_util.rs`, `menu.rs`, `bg_menu.rs`, `drop_util.rs`, `drop.rs`, `tab_drop.rs`). |
+| `sh/` | Shell COM integration: file ops, portable/MTP, clipboard/thumbs, context menu, drag-and-drop (`mod.rs`, `portable.rs`, `fileop.rs`, `rename_sink.rs`, `clip.rs`, `later.rs` = pictures Windows is still making (OneDrive), `menu_util.rs`, `menu.rs`, `bg_menu.rs`, `drop_util.rs`, `drop_temp.rs` = files a program makes only for the drag, `drop.rs`, `tab_drop.rs`). |
 | `selmenu.rs` | "Select" in the folder's menu: all, none, invert. |
 | `share/` | The Share submenu: the Windows share dialog, the share window of the program that syncs the files (`cloud.rs`), apps, `share.txt`. |
 | `shellwin.rs` | Makes the file manager findable as a shell window (`SHOpenFolderAndSelectItems`). |
@@ -65,3 +65,14 @@ The file manager, Recycle Bin and desktop. `main.rs` wires modules, re-exports s
 | `zipx/` | Our own ZIP engine (`mod.rs`, `huffman.rs`, `deflate.rs`, `inflate.rs`, `write.rs`, `read.rs`, `names.rs`). |
 
 `picker/src/` holds the Open dialog and the folder chooser: `lib.rs` (public API, `View`, `run`, `open`), `folder.rs` (`choose_folder`: ours or Windows'), `window.rs` (window procedure, layout, controls, navigation, shortcuts), `listing.rs`, `paint.rs` and `main.rs`.
+
+## Drops from other programs
+
+What was seen in real drags (January 2027), for the next time one "does nothing":
+
+- **Chrome's address**: a `.url` file that exists only in memory (`FileGroupDescriptorW` + `FileContents`). The folder's own drop target
+  saves it, but `DragEnter` must report the left button: without it Windows takes a right-button drag and waits with a menu at (0, 0).
+- **WinBox 3 (`winbox64.exe`)**: `CF_HDROP` with a file in `%TEMP%\wb*.tmp\`, no asynchronous mode. Such a file may be deleted as soon as
+  `Drop` returns, so `drop_temp.rs` has it saved before that and not by the background copier.
+- **WinBox 4.5**: starts no OLE drag at all. A test drop target saw not even a `DragEnter`: its Files window only takes uploads, so there is
+  nothing to accept here. Use its "Download…" button, or WinBox 3.
