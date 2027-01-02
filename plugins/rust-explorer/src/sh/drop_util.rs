@@ -65,7 +65,9 @@ fn drop_onto_target(target: &IDropTarget, data: &IDataObject, pt: POINTL, keys: 
 
 pub(super) fn drop_virtual_folder(main: isize, data: &IDataObject, dir: &PathBuf, pt: POINTL, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> Result<DROPEFFECT> {
     let h = HWND(main as *mut c_void);
-    let eff = if has_hdrop_format(data) {
+    // A file that is only in memory (a browser's address) goes to the folder as it is; shell items are copied as items.
+    let in_memory = super::fileop::has_virtual_files(data) && !super::fileop::has_format(data, w!("Shell IDList Array"));
+    let eff = if in_memory || has_hdrop_format(data) {
         drop_onto_folder_at(h, data, dir, pt, keys, allowed)?
     } else if super::fileop::paste_data_object(h, data, dir)? {
         DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0)

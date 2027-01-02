@@ -155,7 +155,7 @@ impl IDropTarget_Impl for TabDrop_Impl {
         let paths = if self.virtual_files.get() {
             let late_paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
             if late_paths.is_empty() {
-                let eff = drop_virtual_folder(self.main, o.ok()?, &to, *pt, k, allowed)?;
+                let eff = drop_virtual_folder(self.main, o.ok()?, &to, *pt, k, allowed).inspect_err(|_| self.notify_drop(&o, pt, DROPEFFECT_NONE))?;
                 unsafe { *e = eff };
                 self.notify_drop(&o, pt, eff);
                 return Ok(());
@@ -193,7 +193,13 @@ impl IDropTarget_Impl for TabDrop_Impl {
             return Ok(());
         }
         self.notify_drop(&o, pt, eff);
-        unsafe { *e = super::drop_async::dispatch_drop(self.main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh) };
+        unsafe {
+            *e = if super::drop_temp::gone_after_drop(o.ok()?, &paths) {
+                drop_virtual_folder(self.main, o.ok()?, &to, *pt, k, allowed)?
+            } else {
+                super::drop_async::dispatch_drop(self.main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh)
+            };
+        }
         Ok(())
     }
 }

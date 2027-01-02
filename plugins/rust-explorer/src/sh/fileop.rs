@@ -1,5 +1,5 @@
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
-use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::RegisterClipboardFormatW, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::Shell::*}};
+use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::RegisterClipboardFormatW, Ole::*, SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS}}, UI::Shell::*}};
 use winrust_common::t;
 use super::{Op, Outcome, DeleteResult, Deleted, DeleteSink, error_text, failed, finish, perform, is_portable, portable::ITEMS, clip::{Pidls, preferred_drop_effect}, rename_sink::{self, RenameSink, Report}};
 
@@ -14,7 +14,7 @@ pub(super) fn item(p: &PathBuf) -> Result<IShellItem> {
     }
 }
 
-fn has_format(data: &IDataObject, name: PCWSTR) -> bool {
+pub(super) fn has_format(data: &IDataObject, name: PCWSTR) -> bool {
     unsafe {
         let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(name) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
         data.QueryGetData(&fmt) == S_OK
@@ -67,7 +67,8 @@ pub(super) fn drop_onto_folder(h: HWND, data: &IDataObject, dest: &IShellItem) -
             .map(|v| DROPEFFECT(v & (DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)))
             .filter(|&e| e != DROPEFFECT_NONE)
             .unwrap_or(DROPEFFECT_COPY | DROPEFFECT_MOVE);
-        target.DragEnter(data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut eff)?;
+        // The left button: without one the folder takes it for a right-button drag and waits with a menu at (0, 0).
+        target.DragEnter(data, MK_LBUTTON, POINTL::default(), &mut eff)?;
         if eff == DROPEFFECT_NONE {
             let _ = target.DragLeave();
             return Err(E_FAIL.into());
